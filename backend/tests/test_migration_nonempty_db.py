@@ -383,3 +383,71 @@ def test_redundant_constraint_migration_is_dialect_guarded():
     # 守卫必须出现在 upgrade 路径上（不只 downgrade）
     upgrade_body = src.split("def upgrade", 1)[1].split("def downgrade", 1)[0]
     assert "_is_postgres()" in upgrade_body, "upgrade() 没有方言守卫"
+
+
+# ---------- 题本 v1.26.0（kb_errors 三可空列 · b4e9f6a3c1d2）----------
+
+
+def _seed_kb_errors(db: pathlib.Path) -> None:
+    """给 kb_errors 预置一行存量数据（batch 重建不得丢它）。"""
+    c = sqlite3.connect(db)
+    try:
+        c.execute(
+            "INSERT INTO kb_errors (id, user_id, subject, raw_text, status,"
+            " error_cause, intent, created_at)"
+            " VALUES ('err_seed1', 'u_seed', 'SX', '存量题面-不许丢', 'open',"
+            " 'concept_unclear', 'review', CURRENT_TIMESTAMP)"
+        )
+        c.commit()
+    finally:
+        c.close()
+
+
+def test_kb_errors_v126_columns_at_head(db_at_head: pathlib.Path):
+    """空库 upgrade head：stage / media_key / explanation_snapshot_text 三列到位。"""
+    cols = _cols(db_at_head, "kb_errors")
+    for col in ("stage", "media_key", "explanation_snapshot_text"):
+        assert col in cols, f"缺列 {col}：{cols}"
+    r = _alembic(db_at_head, "check")
+    combined = r.stdout + r.stderr
+    assert "No new upgrade operations" in combined, combined[-400:]
+
+
+def test_kb_errors_v126_nonempty_upgrade_keeps_rows(db_at_prev: pathlib.Path):
+    """🔴 非空库（kb_errors 有存量行）升到 head：行保住、新列 NULL、版本到 head。"""
+    _seed_kb_errors(db_at_prev)
+    r = _alembic(db_at_prev, "upgrade", "head")
+    assert r.returncode == 0, f"非空库 upgrade head 失败：{(r.stderr or r.stdout)[-400:]}"
+    assert _version(db_at_prev) == _head()
+    c = sqlite3.connect(db_at_prev)
+    try:
+        row = c.execute(
+            "SELECT raw_text, stage, media_key, explanation_snapshot_text"
+            " FROM kb_errors WHERE id='err_seed1'"
+        ).fetchone()
+    finally:
+        c.close()
+    assert row is not None, "batch 重建丢了存量行"
+    assert row[0] == "存量题面-不许丢"
+    assert row[1] is None and row[2] is None and row[3] is None, "新列应全 NULL（老记录读时推导）"
+
+
+def test_kb_errors_v126_empty_downgrade_then_reupgrade(db_at_head: pathlib.Path):
+    """空库 downgrade 一格 → 三列消失；再升回 head → 恢复。"""
+    r = _alembic(db_at_head, "downgrade", "a7c3e91b2d4f")
+    assert r.returncode == 0, f"downgrade 失败：{(r.stderr or r.stdout)[-400:]}"
+    cols = _cols(db_at_head, "kb_errors")
+    assert "stage" not in cols and "media_key" not in cols
+    assert "explanation_snapshot_text" not in cols
+    assert _alembic(db_at_head, "upgrade", "head").returncode == 0
+    for col in ("stage", "media_key", "explanation_snapshot_text"):
+        assert col in _cols(db_at_head, "kb_errors")
+
+
+def test_kb_errors_v126_repeated_upgrade_idempotent(db_at_head: pathlib.Path):
+    """已在 head 再 upgrade：不得重复加列。"""
+    assert _alembic(db_at_head, "upgrade", "head").returncode == 0
+    cols = _cols(db_at_head, "kb_errors")
+    assert cols.count("stage") == 1
+    assert cols.count("media_key") == 1
+    assert cols.count("explanation_snapshot_text") == 1

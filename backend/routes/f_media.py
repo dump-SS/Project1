@@ -54,14 +54,20 @@ from egress_gate import EGRESS_CONFIRM_HEADER, is_confirmed, require_egress_cons
 import r2_storage
 from r2_sigv4 import SigV4Error
 from schemas.common import APIModel
+from schemas.error_book import ErrorPhotoExtraction, ErrorPhotoExtractRequest
 from schemas.media_summary import MediaSummary
 from schemas.user import User
 from media_summary import MediaSummaryError, summarize_media
+from error_book_extract import ErrorBookExtractError, extract_error_question
 from .deps import current_user
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/f/media", tags=["F 板块·媒体"])
+# 题本拍照抽取（契约 v1.26.0）：前缀 /f/error-book 与上面的 /f/media 不同，
+# 但同属「F 板块视觉消费」链路——归属校验、A1 门控、取图错误分档全部复用
+# 本文件的既有函数，故放在同一个模块里；路由本体见文件尾部。
+error_book_router = APIRouter(prefix="/f/error-book", tags=["F 板块·媒体"])
 
 # --- 上传约束（pilot 期够用，二期按需放开）---
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5MB
@@ -372,3 +378,44 @@ def summarize_media_endpoint(
             detail={"code": "STORAGE_FAILED", "message": "图片读取失败，请稍后再试"},
         ) from e
     return MediaSummary(summary=summary, subject=subject)
+
+# ---------- 题本拍照抽取（契约 v1.26.0 / 附录 C 6：拍照录入改多模态实现） ----------
+
+@error_book_router.post(
+    "/extract",
+    response_model=ErrorPhotoExtraction,
+    summary="从已上传照片抽取一题的题面草稿（不自动入题本）",
+)
+def extract_error_book_photo(
+    payload: ErrorPhotoExtractRequest,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    x_egress_confirm: str | None = Header(None, alias=EGRESS_CONFIRM_HEADER),
+) -> ErrorPhotoExtraction:
+    """草稿链路：归属 → A1 门控 → 取图 → 视觉抄录。**不落库、不建题本记录**。
+
+    顺序刻意与 summary 端点一致：先 _assert_owner（403，越权不触达 R2/LLM）、
+    再 require_egress_consent（428，未确认不取图）、最后才取图调模型
+    （404 图已删 / 502 模型失败，均可恢复重试）。
+    """
+    _assert_owner(payload.media_key, user.user_id)
+    require_egress_consent(
+        db,
+        user.user_id,
+        confirmed=is_confirmed(x_egress_confirm),
+        scene="error_book_extract",
+    )
+    data, mime = _load_media_bytes_or_raise(payload.media_key)
+    try:
+        return extract_error_question(data, mime, user.user_id)
+    except ErrorBookExtractError as e:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"code": "EXTRACT_FAILED", "message": str(e)},
+        ) from e
+    except r2_storage.R2Error as e:  # 防御：r2 层故障不该伪装成 LLM 失败
+        logger.warning("[F-MEDIA] 题面抽取期间 R2 异常 user=%s key=%s: %s", user.user_id, payload.media_key, e)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"code": "STORAGE_FAILED", "message": "图片读取失败，请稍后再试"},
+        ) from e

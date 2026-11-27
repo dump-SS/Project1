@@ -22,6 +22,9 @@ ERROR_CAUSES = (
     "other",
 )
 ERROR_INTENTS = ("review", "good", "typical", "doubtful")
+# 整理状态（契约 v1.26.0 ErrorRecordStage）：raw / organized。
+# ⚠️ 不限制题目查看、分组或复习，也不改变 D48 掌握度归因（mastery 只看 error_cause）。
+ERROR_STAGES = ("raw", "organized")
 
 
 class ErrorRecordCreate(APIModel):
@@ -38,6 +41,13 @@ class ErrorRecordCreate(APIModel):
     error_cause: str | None = Field(None, alias="errorCause")
     intent: str | None = Field(None, alias="intent")
     source_exam_id: str | None = Field(None, alias="sourceExamId")
+    # 整理状态（契约 v1.26.0）：可省略；省略时按「有错因或意图 → organized，否则 raw」
+    # 落库。显式 organized 须已有错因或意图（服务端 400，见 routes 校验）。
+    stage: str | None = Field(None, alias="stage")
+    # 可选原图附件：只传本人 key（POST /f/media 返回），不得传字节/外部 URL。
+    # 保存前服务端验证归属（非本人 403）与存在性（不存在 400）；原图删除后
+    # 不影响题面文字与复习结果（D55），服务端不自动清图。
+    media_key: str | None = Field(None, alias="mediaKey", max_length=512)
 
 
 class ErrorRecordUpdate(APIModel):
@@ -51,6 +61,9 @@ class ErrorRecordUpdate(APIModel):
     intent: str | None = Field(None, alias="intent")
     # 传 null 表示清除关联；用 model_fields_set 区分「没传」与「显式传 null」
     source_exam_id: str | None = Field(None, alias="sourceExamId")
+    # 显式 organized 须在更新后仍有错因或明确意图（否则 400）；未传 stage 且改动
+    # 错因/意图时以更新后的值推导；仅更新其它字段则保留原状态。
+    stage: str | None = Field(None, alias="stage")
 
 
 class LinkedPoint(APIModel):
@@ -59,6 +72,18 @@ class LinkedPoint(APIModel):
     point_id: str = Field(..., alias="pointId")
     name: str | None = None
     confidence: float | None = None
+
+
+class ErrorExplanationSnapshot(APIModel):
+    """讲解快照（契约 v1.26.0，附录 C 1C）：用户明确保存的可见讲解纯文本。
+
+    不含对话引用（D46：不以消息 ID 为唯一来源）、媒体数据或隐式上下文；
+    展示时按不可信文本处理（前端转义是防线，后端只存纯文本）。
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    text: str = Field(..., min_length=1, max_length=8000)
 
 
 class ErrorRecord(APIModel):
@@ -79,6 +104,42 @@ class ErrorRecord(APIModel):
     error_cause: str | None = Field(None, alias="errorCause")
     intent: str | None = Field(None, alias="intent")
     source_exam_id: str | None = Field(None, alias="sourceExamId")
+    # 整理状态（契约 v1.26.0）：老记录未存时按「有错因或意图 → organized，
+    # 否则 raw」读时推导（推导在 routes._to_item，本 schema 只承载输出）。
+    stage: str = "raw"
+    # 可选原图附件 key；原图删除后不影响题面文字与复习结果（D55）
+    media_key: str | None = Field(None, alias="mediaKey")
+    explanation_snapshot: ErrorExplanationSnapshot | None = Field(
+        None,
+        alias="explanationSnapshot",
+    )
+
+
+class ErrorPhotoExtractRequest(APIModel):
+    """拍照抽取题面草稿的请求（契约 v1.26.0 ErrorPhotoExtractRequest）。
+
+    只传本人已上传的 media key；不得传图片字节或外部 URL。
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    media_key: str = Field(..., alias="mediaKey", min_length=1, max_length=512)
+
+
+class ErrorPhotoExtraction(APIModel):
+    """抽取结果（契约 v1.26.0）：可校对的草稿或无法识别的说明。不落库。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    status: str  # ready / needs_retake（服务端校验后只会是这两个值）
+    raw_text: str | None = Field(
+        None, alias="rawText", max_length=4000,
+        description="ready 时为可编辑的非空题面草稿；needs_retake 时为 null。不作为标准答案。",
+    )
+    warnings: List[str] = Field(
+        default_factory=list,
+        description="待人工核对的公式、图形或重新拍摄提示；最多 5 条，每条 ≤200 字。",
+    )
 
 
 class ErrorBookList(APIModel):

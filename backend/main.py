@@ -222,6 +222,9 @@ api_v1.include_router(governance.router)
 # 契约由 dev-3 在契约同步那轮补（含 calculator / file_summary 与本组 path），
 # 版本号以其合入结果为准——这里不预写，避免与最终版本对不上。
 api_v1.include_router(f_media.router)
+# 题本拍照抽取（契约 v1.26.0）：/f/error-book 前缀与 /f/media 不同，
+# 但归属校验/A1 门控/取图错误分档全部复用 f_media 的既有函数，同模块同 tag。
+api_v1.include_router(f_media.error_book_router)
 
 app.include_router(health.router)
 app.include_router(api_v1)

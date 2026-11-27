@@ -50,6 +50,18 @@ class ChatMessageRequest(APIModel):
         alias="floatContext",
         description="随手问浮窗内前几轮输入输出（多轮追问用），role 为 user / assistant",
     )
+    error_record_id: str | None = Field(
+        None,
+        alias="errorRecordId",
+        max_length=128,
+        description=(
+            "题本受限问答专用（契约 v1.26.0），仅 ephemeral=true 且不带 mediaKey 时使用。"
+            "绑定当前用户的未删除题本记录：不存在/已删除/非本人一律 404；"
+            "无持久授权且未带 X-Egress-Confirm 返回 428，绝不调用模型。"
+            "服务端只把题面（rawText）送模型；学生作答、错因自述、原图、"
+            "未经校验的浮窗历史与知识库原始素材一律不送。不回流主对话、不出卡。"
+        ),
+    )
     structured_payload: ChatStructuredPayload | None = Field(
         None,
         alias="structuredPayload",

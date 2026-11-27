@@ -124,6 +124,17 @@ class ErrorRecord(Base):
     intent: Mapped[str | None] = mapped_column(String(16), nullable=True)  # review/good/typical/doubtful
     # 来源考试（D49）：错题可标记来自某次考试
     source_exam_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # 整理状态（契约 v1.26.0 ErrorRecordStage）：raw / organized；NULL = 老记录，
+    # 读时按「有错因或意图 → organized，否则 raw」推导。**不限制查看/分组/复习**，
+    # 也不进 mastery 公式（D48 归因只看 error_cause，与 stage 无关）。
+    stage: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # 可选原图附件（契约 v1.26.0）：保存前验证归属与存在性；**原图删除不影响题面
+    # 文字与复习结果（D55）**——这里只存 key 引用，禁止自动/定时清图。
+    media_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # 讲解快照（契约 v1.26.0 1C）：用户明确保存的可见讲解**纯文本**（≤8000 字）。
+    # 不存对话消息 ID（D46：30 天 TTL 后成死链）、不再送模型；覆盖不追加，
+    # 随题本记录的删除策略处理（软删同 hidden，物理删同没）。
+    explanation_snapshot_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
     last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # 软删

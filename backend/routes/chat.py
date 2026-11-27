@@ -35,7 +35,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, 
 from sqlalchemy.orm import Session
 
 import r2_storage
-from chat_engine import greeting, handle_ephemeral, handle_message
+from chat_engine import greeting, handle_ephemeral, handle_error_record_qa, handle_message
 from chat_jobs import (
     MAX_ACTIVE_JOBS_PER_USER,
     POLL_AFTER_MS,
@@ -47,6 +47,7 @@ from chat_jobs import (
 from database import get_db
 from egress_gate import EGRESS_CONFIRM_HEADER, is_confirmed, require_egress_consent
 from models.chat import ChatJob
+from models.knowledge import ErrorRecord as ErrorRecordORM
 from schemas.chat import (
     ChatGreeting,
     ChatJob as ChatJobSchema,
@@ -101,6 +102,32 @@ def send_message(
     _user: User = Depends(current_user),
     x_egress_confirm: str | None = Header(None, alias=EGRESS_CONFIRM_HEADER),
 ) -> ChatReply:
+    # 题本受限问答（契约 v1.26.0 errorRecordId）——形状校验在最前：
+    # - 非浮窗路径带 errorRecordId → 400（契约「非浮窗路径使用返回 400」；
+    #   主对话不受限，题面必须走受控的浮窗问答链路）；
+    # - 题本问答 + mediaKey → 400（契约「仅 ephemeral=true 且不带 mediaKey 时
+    #   使用」）。刻意放在 _assert_owner **之前**：此时不该触碰媒体归属判定，
+    #   否则一个越权 key 会把形状错误误报成 403。
+    if payload.error_record_id is not None:
+        if not payload.ephemeral:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "VALIDATION_FAILED",
+                    "message": "题本问答仅支持随手问浮窗，请在浮窗中使用",
+                    "field": "errorRecordId",
+                },
+            )
+        if payload.media_key:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "VALIDATION_FAILED",
+                    "message": "题本问答使用题本里的题面，不接受附件",
+                    "field": "errorRecordId",
+                },
+            )
+
     media = None
     if payload.media_key:
         # 归属校验先行：越权 key 在这里就403，且不触达 R2。
@@ -129,6 +156,8 @@ def send_message(
         # 随手问浮窗（受限 Chat 基础问答，D51）：floatContext 携带浮窗内前几轮。
         # 结构化引用显式 400：浮窗是受限基础问答、没有 chip UI——静默丢掉引用
         # 正是本任务要消灭的「用户以为 AI 知道，其实不知道」（PR2 派单 §4）。
+        # 该 400 同时覆盖题本问答 + structuredPayload 同传（契约 errorRecordId
+        # 「与 structuredPayload 同传…返回 400」；未经校验的 payload 不得注入受限问答）。
         if payload.structured_payload is not None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -138,6 +167,29 @@ def send_message(
                     "field": "structuredPayload",
                 },
             )
+        if payload.error_record_id is not None:
+            # 题本受限问答（契约 v1.26.0 / 附录 C 1C）。顺序（契约口径）：
+            # ① 先查本人未删记录——不存在/已删/非本人一律 404（不泄露「存在但不属于你」）；
+            # ② 再断言本次授权——无持久授权且未带确认头 428，**绝不调用模型**；
+            # ③ 都过了才把题面交给 chat_engine.handle_error_record_qa。
+            record = db.get(ErrorRecordORM, payload.error_record_id)
+            if (
+                record is None
+                or record.user_id != _user.user_id
+                or record.deleted_at is not None
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={"code": "RESOURCE_NOT_FOUND", "message": "错题不存在"},
+                )
+            # A1 门控（同带图分支）：题面出域需持久开关或本次确认，否则 428。
+            require_egress_consent(
+                db,
+                _user.user_id,
+                confirmed=is_confirmed(x_egress_confirm),
+                scene="error_record_qa",
+            )
+            return handle_error_record_qa(db, _user.user_id, payload.content, record=record)
         return handle_ephemeral(
             db,
             _user.user_id,

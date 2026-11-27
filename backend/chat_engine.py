@@ -1128,6 +1128,98 @@ def handle_ephemeral(
     )
 
 
+def handle_error_record_qa(
+    db: Session,
+    user_id: str,
+    content: str,
+    *,
+    record,
+) -> ChatReply:
+    """题本受限问答（契约 v1.26.0 ``errorRecordId``，附录 C 1C）。
+
+    用户在自己错题本里就一道已有题目主动提问。与普通浮窗（handle_ephemeral）
+    的差别与纪律：
+
+    - **送模型的内容只多一段服务端读出的题面**（``record.raw_text``，≤4000 字、
+      录入时已过敏感词阻断）。学生作答、错因自述、原图、structuredPayload、
+      **未经服务端校验的 floatContext**、知识库原始素材一律不送——这是契约
+      errorRecordId 描述里的硬清单，不是风格建议；
+    - **floatContext 不拼入**：契约 floatContext 描述「题本问答不将未经服务端
+      校验的历史拼入模型上下文」——本轮只答本题，不带浮窗历史；
+    - **画像 + 上下文栈单向继承**（与普通浮窗同构）：它们是服务端自己的派生
+      数据，不在禁送清单；不回流、不入栈、不出卡的性质与浮窗一致；
+    - **归属与授权在路由层完成**（routes/chat.py）：查到本人未删记录（否则 404）、
+      过 A1 门控（否则 428）后才进本函数——这里拿到的必是已授权的记录，
+      ``data_class`` 因此取 ``user_error_content``（独立 generate 调用点、字面量
+      context，满足 egress AST 扫描；普通浮窗的 state_plan 口径不受影响）；
+    - **计费照常**：真实调用落 usage_ledger（feature_tier=chat），失败/Mock 由
+      估算兜底（与主 Chat / 浮窗同一套互斥标记）；
+    - 危机信号优先于题面：命中即走 L3 转介，**题面不送模型**。
+    """
+    content = (content or "").strip()
+    crisis = crisis_check(content, user_id=user_id)
+    if crisis.is_crisis:
+        if crisis.layer == "l2_semantic" and crisis.usage != (0, 0) and not recorded_real_usage():
+            _record_usage(db, user_id, content, CRISIS_RESPONSE)
+        return _handle_crisis(db, user_id, content, crisis)
+
+    intent = detect_intent(content, None)
+    safe = sanitize_text(content) or content
+    session = _get_or_create_session(db, user_id)
+    stack = _load_stack(session)
+    profile_rows = _load_profile(db, user_id, _intent_to_profile_groups(intent))
+    system = _build_system_prompt(profile_rows, stack)
+    system += "\n\n" + _format_style(_load_style(db, user_id))
+
+    # 只有服务端读出的题面 + 本轮问题；floatContext / structuredPayload 不进来
+    lines = [
+        "# 题本问答（受限 · 针对一道已有题目的讲解）",
+        "# 用户正在看自己题本里的一道题，就这道题提问。除下面这段题面外没有其它题目材料；",
+        "# **不要出卡片、不要建议跳转/建目标/开始专注等操作，只回答这个问题**。",
+        "",
+        "# 题面（服务端从题本记录读出）",
+        (record.raw_text or "").strip(),
+        "",
+        f"用户：{safe}",
+    ]
+    user_prompt = "\n".join(lines)
+
+    provider = get_provider()
+    # 🔴 D13 同款：generate 前落盘挂起写（session upsert 的 flush），慢调用窗口
+    # 不持 SQLite 写锁；L174 同款：_usage_begin_call 清标记 + context 带 user_id，
+    # 真实调用落 usage_ledger 数值流水，失败/Mock 由估算兜底（不重复记账）。
+    db.commit()
+    _usage_begin_call()
+    llm_text = provider.generate(
+        user_prompt,
+        context={
+            "system": system,
+            "scene": "error_record_qa",
+            # ⚠️ data_class 必须是本 dict 里的**字面量**（AST 扫描约定）。
+            #    题面是用户自己的内容、用户本轮主动发起问答（A1 门控已在路由层），
+            #    归 user_error_content（egress_guard 判定规则同款）。
+            "data_class": "user_error_content",
+            "user_id": user_id,
+            "feature_tier": "chat",
+        },
+    )
+
+    reply, _cards, _blocked = _resolve_reply(llm_text)
+    # 受限问答：只回纯文本；不入栈、不写回主对话原文（不回流）、不写 raw messages
+    if llm_text is not None and not recorded_real_usage():
+        _record_usage(db, user_id, user_prompt, reply)
+    db.commit()
+
+    return ChatReply(
+        reply=reply,
+        intent=intent,
+        crisis=False,
+        cards=[],
+        session_id=session.id,
+        context_stack=stack,
+    )
+
+
 def _handle_crisis(db: Session, user_id: str, content: str, decision=None) -> ChatReply:
     session = _get_or_create_session(db, user_id)
     session.last_active_at = _utcnow()

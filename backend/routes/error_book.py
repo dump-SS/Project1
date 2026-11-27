@@ -1,14 +1,17 @@
-"""板块二错题本 API（PRD 12.3.2，契约 v1.5 错题本 5 条 + 复习 1 条）。
+"""板块二错题本 API（PRD 12.3.2，契约 v1.5 错题本 5 条 + 复习 1 条；v1.26.0 增量）。
 
 - GET    /error-book                    列表（subject/status 过滤，软删过滤）
-- POST   /error-book                    录入（原文只本地；录入前敏感词检测；pointIds 直接关联）
+- POST   /error-book                    录入（原文只本地；录入前敏感词检测；pointIds 直接关联；
+                                        可选 stage / mediaKey——见 v1.26.0 段）
 - GET    /error-book/{errorId}          详情
-- PATCH  /error-book/{errorId}          改错因/状态/关联点
+- PATCH  /error-book/{errorId}          改错因/状态/关联点/整理状态
+- PUT    /error-book/{errorId}/explanation-snapshot   讲解快照（覆盖式，契约 v1.26.0）
 - DELETE /error-book/{errorId}          软删（deleted_at）
 - POST   /error-book/{errorId}/review   复习（recallCorrect → 更新间隔 + review log）
 
 合规：rawText/studentAnswer/correctAnswer/errorNote 属 knowledge_raw，
 永不出域；EgressGuard 黑名单独立校验，本模块不调用云端 LLM。
+讲解快照同样只在本人未删记录上写纯文本，不调模型、不写主对话（附录 C 1C）。
 """
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, s
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+import r2_storage
 from database import get_db
 from models.knowledge import (
     ErrorPoint as ErrorPointORM,
@@ -30,7 +34,9 @@ from privacy_filter import contains_sensitive_info
 from schemas.error_book import (
     ERROR_CAUSES,
     ERROR_INTENTS,
+    ERROR_STAGES,
     ErrorBookList,
+    ErrorExplanationSnapshot,
     ErrorRecord,
     ErrorRecordCreate,
     ErrorRecordDeleted,
@@ -41,6 +47,7 @@ from schemas.error_book import (
 )
 from schemas.user import User
 from .deps import current_user
+from .f_media import _assert_owner
 
 logger = __import__("logging").getLogger(__name__)
 
@@ -56,12 +63,90 @@ def _gen(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
 
 
+def _derive_stage(error_cause: str | None, intent: str | None) -> str:
+    """整理状态读时推导（契约 v1.26.0 ErrorRecord.stage）：有错因或意图 → organized。
+
+    ⚠️ stage 不参与 D48 掌握度归因：mastery 仍只看 error_cause（附录 C D48 行），
+    本函数的输出只用于展示与录入默认值，绝不当 mastery 输入。
+    """
+    return "organized" if (error_cause is not None or intent is not None) else "raw"
+
+
+def _validate_stage(stage: str | None, error_cause: str | None, intent: str | None) -> None:
+    """显式 stage 的合法性（契约：显式 organized 须已有错因或意图）。
+
+    - 非法枚举值 → 400；显式 organized 但无错因且无意图 → 400（否则「整理好」
+      状态会被用来伪装成已完成录入，复习列表里出现看起来可复习实际没题面的条目）；
+    - 显式 raw 不拦：把一条有错因的题标回 raw 是用户自由（状态不限制任何行为）。
+    """
+    if stage is None:
+        return
+    if stage not in ERROR_STAGES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "VALIDATION_FAILED",
+                "message": f"stage 取值非法，可选：{'、'.join(ERROR_STAGES)}",
+                "field": "stage",
+            },
+        )
+    if stage == "organized" and error_cause is None and intent is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "VALIDATION_FAILED",
+                "message": "标记为 organized 前请先补充错因或意图",
+                "field": "stage",
+            },
+        )
+
+
+def _validate_media_key(key: str | None, user_id: str, db: Session) -> None:
+    """录入/更新时的原图附件校验（契约 v1.26.0：保存前验证归属与存在性）。
+
+    - 归属：与 GET/DELETE /f/media 同一套 `_assert_owner`（非本人 403，
+      不泄露 key 是否存在；越权请求不触达 R2）；
+    - 存在性：R2 读取验证（不存在/已删 400；R2 未配置 503——部署问题不该
+      被伪装成用户输入错误）。
+    """
+    if key is None:
+        return
+    _assert_owner(key, user_id)
+    try:
+        r2_storage.get_object(key)
+    except r2_storage.R2NotConfigured as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "R2_NOT_CONFIGURED", "message": "对象存储未配置，请联系管理员"},
+        ) from e
+    except r2_storage.R2Error as e:
+        if e.status == 404:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "VALIDATION_FAILED",
+                    "message": "原图不存在或已被删除，请重新上传后再保存",
+                    "field": "mediaKey",
+                },
+            ) from e
+        logger.warning("[ERROR_BOOK] mediaKey 存在性检查失败 user=%s key=%s: %s", user_id, key, e)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"code": "STORAGE_FAILED", "message": "图片读取失败，请稍后再试"},
+        ) from e
+
+
 def _to_item(row: ErrorRecordORM, db: Session) -> dict:
     pts = db.execute(
         select(ErrorPointORM, KnowledgePointORM)
         .join(KnowledgePointORM, KnowledgePointORM.id == ErrorPointORM.point_id)
         .where(ErrorPointORM.error_id == row.id)
     ).all()
+    snapshot = None
+    if row.explanation_snapshot_text:
+        snapshot = ErrorExplanationSnapshot(text=row.explanation_snapshot_text).model_dump(
+            by_alias=True
+        )
     return {
         "errorId": row.id,
         "subject": row.subject,
@@ -84,6 +169,11 @@ def _to_item(row: ErrorRecordORM, db: Session) -> dict:
         "errorCause": row.error_cause,
         "intent": row.intent,
         "sourceExamId": row.source_exam_id,
+        # 整理状态（v1.26.0）：落库值优先；老记录（NULL）读时推导
+        "stage": row.stage if row.stage in ERROR_STAGES else _derive_stage(row.error_cause, row.intent),
+        # 可选原图附件（v1.26.0）：只回引用；原图是否已删不影响本题展示（D55）
+        "mediaKey": row.media_key,
+        "explanationSnapshot": snapshot,
     }
 
 
@@ -209,6 +299,11 @@ def create_error(
         )
     _check_sensitive(payload)
     _validate_dimensions(payload.error_cause, payload.intent)
+    # v1.26.0：显式 organized 须已有错因或意图；省略时按推导值落库
+    _validate_stage(payload.stage, payload.error_cause, payload.intent)
+    # v1.26.0：原图附件保存前验证归属（403）与存在性（400）——在写库之前做，
+    # 失败即整次录入失败，不留半截记录
+    _validate_media_key(payload.media_key, _user.user_id, db)
 
     err = ErrorRecordORM(
         id=_gen("err"),
@@ -225,6 +320,10 @@ def create_error(
         error_cause=payload.error_cause,
         intent=payload.intent,
         source_exam_id=payload.source_exam_id,
+        # v1.26.0：stage 省略时按「有错因或意图 → organized，否则 raw」落库；
+        # mediaKey 只存引用（归属/存在性已在上方验证）
+        stage=payload.stage if payload.stage is not None else _derive_stage(payload.error_cause, payload.intent),
+        media_key=payload.media_key,
     )
     db.add(err)
     db.flush()
@@ -356,6 +455,19 @@ def update_error(
         for pid in payload.point_ids:
             if db.get(KnowledgePointORM, pid) is not None:
                 db.add(ErrorPointORM(id=_gen("erp"), error_id=error_id, point_id=pid, confidence=1.0))
+    # v1.26.0 整理状态（契约 ErrorRecordUpdate.stage）：
+    # - 未传 stage 且本次改动错因/意图 → 以更新后的值重新推导；
+    # - 仅更新其它字段 → 保留原状态（老记录 NULL 继续读时推导）；
+    # - 显式 stage → 校验「organized 须更新后仍有错因或意图」后落库。
+    # 整理状态不改变复习资格、不进 mastery 公式（D48）。
+    if "stage" in payload.model_fields_set:
+        _validate_stage(payload.stage, row.error_cause, row.intent)
+        row.stage = payload.stage
+    elif payload.error_cause is not None or payload.intent is not None:
+        # 上面两行刚按「非空才更新」改过 error_cause/intent，此处以行上现值推导
+        row.stage = _derive_stage(row.error_cause, row.intent)
+    # 契约 v1.26.0 的 ErrorRecordUpdate 未定义 mediaKey（附件只在录入时设置）——
+    # 不超范围实现换图；原图删除后不影响题面与复习（D55），服务端不自动清图。
     db.commit()
 
     # 只有「有错因」的才喂 mastery（D48）：无错因的 star 题不触发重算
@@ -367,6 +479,42 @@ def update_error(
             recompute_and_store(db, _user.user_id, ep[0])
         db.commit()
 
+    return ErrorRecord.model_validate(_to_item(row, db))
+
+
+@router.put(
+    "/{error_id}/explanation-snapshot",
+    response_model=ErrorRecord,
+    summary="保存或替换一道题的讲解快照（契约 v1.26.0）",
+)
+def save_explanation_snapshot(
+    error_id: str,
+    payload: ErrorExplanationSnapshot,
+    db: Session = Depends(get_db),
+    _user: User = Depends(current_user),
+) -> ErrorRecord:
+    """附录 C 1C：题本里可带题问 AI，答案**存快照**归进题本。
+
+    - **用户发起**：只有用户明确保存当前可见的 AI 回答才调用；服务端不代存；
+    - **只存可见纯文本**：调用方传展示用文本，不传对话消息 ID（D46：消息 30 天
+      TTL 后引用成死链）、不传媒体数据或隐式上下文；后端不再把快照送任何模型；
+    - **覆盖不追加**：同一道题只保留一份快照，重复保存直接替换旧文本；
+    - **不调模型、不写主对话**：本端点只做一次带归属校验的 UPDATE；
+    - **随题本删除**：快照列随 kb_errors 行存在——软删后随记录一起不可查，
+      物理删除（若有）自然一并消失，无需额外清理任务。
+
+    敏感词阻断刻意不做（PRD 12.10 只约束「录入」的 rawText/errorNote）：快照是
+    用户自己确认保存的 AI 回答文本，展示时由前端按不可信文本处理；契约本端点
+    的 400 只有形状校验（text 1-8000，pydantic → 统一 VALIDATION_FAILED）。
+    """
+    row = db.get(ErrorRecordORM, error_id)
+    if row is None or row.user_id != _user.user_id or row.deleted_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "RESOURCE_NOT_FOUND", "message": "错题不存在"},
+        )
+    row.explanation_snapshot_text = payload.text  # 覆盖，不追加
+    db.commit()
     return ErrorRecord.model_validate(_to_item(row, db))
 
 
