@@ -1,7 +1,8 @@
 openapi: 3.0.3
 info:
   title: 学习状态智能助手 API（板块一 + 板块二 MVP）
-  version: 1.25.0
+  version: 1.26.0
+  x-version-note: 'v1.26.0（题本契约先行）：受限问答的题本引用、可选整理状态、照片题面抽取与题本快照。只定义目标契约，不代表实现已上线。'
   description: "中学学情导学与状态评估 API。\n\n来源：`docs/api-design-unified.md`（唯一生效版本），对应 `PRD-学习状态智能助手.md`。\n\
     本文件严格按该设计文档生成，未引入文档之外的字段。\n\n主流程：创建目标 ① → 生成计划 ② → 提交学习记录 ③ → 计算状态 ④ → 返回建议 ⑤（外加周期复盘与反馈回路）。\n\
     \n约定要点：\n- 所有资源以当前 token 用户为作用域，不设 userId 路径参数，不存在跨用户读取接口。\n- 写接口可选携带 `Idempotency-Key`\
@@ -1061,10 +1062,10 @@ paths:
       summary: 发送一条消息，获取助手真实回复（M1 最小真链路）
       description: '首页 Chat 的真链路入口。单对话模型：无历史列表、无「新建对话」（D45）。 意图走三通道（斜杠命令 / 按钮 / 模型裸判，D3）；动作类请求（加题本
         / 改画像 / 建目标） 由模型出锚定确认卡交用户确认，不在本接口直接执行（#17 第三层）；危机信号走 L3 转介， 事件细节不进画像（D37）。浮窗路径（ephemeral=true，D51）走受限问答：不入上下文栈、
-        不回流主对话、不出卡。
+        不回流主对话、不出卡。题本问答仅接受 errorRecordId 引用；未经校验的 structuredPayload 不得直接注入受限问答。题面送模型前须校验归属及本次授权，未确认返回 428。
 
         ⚠️ 带图同步分支已由 v1.13.0 的 `POST /chat/media` 取代：前端自 v1.13.0 起不再向本接口 传 `mediaKey`。本接口仍接受该字段以保持向后兼容，但
-        `400`（ephemeral + 附件）与 `403`（越权 key）只可能由这条已废弃的带图分支触发，新调用方不要依赖。'
+        该旧分支仍拒绝浮窗附件（400）和越权媒体 key（403）；新调用方不要依赖同步带图。'
       parameters:
       - $ref: '#/components/parameters/EgressConfirm'
       requestBody:
@@ -1090,8 +1091,20 @@ paths:
                 cards: []
                 sessionId: cs_8f3a1b2c
                 contextStack: []
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
         '401':
           $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '428':
+          description: 带图或题本问答需要本次确认（EGRESS_CONFIRM_REQUIRED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           $ref: '#/components/responses/InternalServerError'
   /chat/media:
@@ -3314,6 +3327,41 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
+  /error-book/{errorId}/explanation-snapshot:
+    put:
+      tags: [错题本]
+      operationId: saveErrorExplanationSnapshot
+      summary: 保存或替换一道题的讲解快照
+      description: >-
+        用户明确保存当前可见的 AI 回答后才调用。仅写本人未删除的题本记录，不调用模型、不写主对话；
+        保存展示用纯文本，不使用对话消息 ID 回读；重复保存同一文本覆盖而不追加。随所属题本记录的删除策略处理。
+      parameters:
+      - in: path
+        name: errorId
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ErrorExplanationSnapshot'
+      responses:
+        '200':
+          description: 保存后的题本记录
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorRecord'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GuardianAuthorizationExpired'
+        '404':
+          $ref: '#/components/responses/NotFound'
   /error-book/{errorId}/review:
     post:
       tags:
@@ -4836,6 +4884,52 @@ paths:
                   message: 这次没能从照片里认出作业项，请重试一次
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /f/error-book/extract:
+    post:
+      tags: [F 板块·媒体]
+      operationId: extractErrorRecordPhoto
+      summary: 从已上传照片抽取一题的题面草稿
+      description: >-
+        验证媒体归属与 A1 授权后才取图并调用视觉模型。只读本张照片，不携带题本、对话或知识库原始素材。
+        模型只抄录可辨识题面，不解题、不补写、不抽取学生作答。返回可编辑草稿，不创建题本记录；
+        用户校对后另用 POST /error-book 保存。图片模糊或含多题且无法确定时返回可操作提示，不自动选题。
+      parameters:
+      - $ref: '#/components/parameters/EgressConfirm'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ErrorPhotoExtractRequest'
+      responses:
+        '200':
+          description: 可校对的草稿或无法识别的说明
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorPhotoExtraction'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '428':
+          description: EGRESS_CONFIRM_REQUIRED；用户确认后可重试本次请求
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: 视觉模型失败，错误码 EXTRACT_FAILED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /f/media/{key}/summary:
     post:
       tags:
@@ -4979,7 +5073,8 @@ components:
       description: 'A1（v1.25.0）：带图出域的一次性确认。`knowledgeAiEgressEnabled` 关闭时，
         传 `1` 表示用户已在本轮弹窗确认，本次放行并留痕；不传或其它值 → 428
         `EGRESS_CONFIRM_REQUIRED`。开关开启时该头被忽略。适用：`POST /chat`（带图分支）、
-        `POST /chat/media`、`POST /f/worksheet/extract`、`POST /f/media/{key}/summary`。'
+        `POST /chat/media`、`POST /f/worksheet/extract`、`POST /f/media/{key}/summary`，以及
+        v1.26.0 的题本受限问答和 `POST /f/error-book/extract`。'
       schema:
         type: string
         enum: ['1']
@@ -7128,6 +7223,10 @@ components:
       - good
       - typical
       - doubtful
+    ErrorRecordStage:
+      type: string
+      enum: [raw, organized]
+      description: 整理状态，不限制题目查看、分组或复习；不改变 D48 掌握度归因规则。
     ErrorRecordCreate:
       type: object
       required:
@@ -7167,6 +7266,14 @@ components:
         sourceExamId:
           type: string
           description: 来源考试 ID（D49；错题可标记来自某次考试）
+        stage:
+          allOf:
+          - $ref: '#/components/schemas/ErrorRecordStage'
+          description: 可省略；有错因或明确意图的录入默认 organized，否则 raw。显式 organized 须已有错因或意图。
+        mediaKey:
+          type: string
+          maxLength: 512
+          description: 可选的本人原图附件；保存前验证归属与存在性。不依赖对话留存，可通过既有媒体接口删除。
     ErrorRecordUpdate:
       type: object
       description: 错题局部更新，至少传一项
@@ -7194,6 +7301,12 @@ components:
           type: string
           nullable: true
           description: 来源考试 ID；传 null 表示清除关联
+        stage:
+          allOf:
+          - $ref: '#/components/schemas/ErrorRecordStage'
+          description: >-
+            显式 organized 须在更新后仍有错因或明确意图。未传 stage 且改动错因或意图时，以更新后的值推导状态；
+            仅更新其它字段则保留状态。整理状态不改变复习资格。
     LinkedPoint:
       type: object
       required:
@@ -7264,6 +7377,25 @@ components:
           type: string
           nullable: true
           description: 来源考试 ID（D49）
+        stage:
+          allOf:
+          - $ref: '#/components/schemas/ErrorRecordStage'
+          description: 整理状态；老记录未存状态时，用有错因或意图 → organized，否则 raw 的规则读时推导。
+        mediaKey:
+          type: string
+          nullable: true
+          description: 可选原图附件；原图删除后不得影响题目的文字内容和复习结果。
+        explanationSnapshot:
+          $ref: '#/components/schemas/ErrorExplanationSnapshot'
+    ErrorExplanationSnapshot:
+      type: object
+      required: [text]
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 8000
+          description: 用户确认保存的可见讲解纯文本，不含对话引用、媒体数据或隐式上下文；展示时按不可信文本处理。
     ErrorBookList:
       type: object
       required:
@@ -8543,9 +8675,18 @@ components:
           type: boolean
           default: false
           description: 随手问浮窗（D51）：true 时不入上下文栈、不回流主对话、不出卡， 走受限问答（隐式上下文不带入）。
+        errorRecordId:
+          type: string
+          maxLength: 128
+          description: >-
+            题本受限问答专用，仅 ephemeral=true 且不带 mediaKey 时使用。绑定当前用户的未删除题本记录；
+            与 structuredPayload 同传或在非浮窗路径使用返回 400；不存在、已删除或不属于当前用户均返回 404。
+            服务端读取题面仅用于本轮主动问答，
+            复用知识内容授权与留痕；无持久授权且未带 X-Egress-Confirm 确认时返回 428，不调用模型。
+            不把原图、学生作答、错因自述或知识库原始素材发送给模型，不回写主对话。
         floatContext:
           type: array
-          description: 浮窗内前几轮问答（仅 ephemeral=true 时传递；主对话路径忽略）。
+          description: 浮窗内前几轮问答（仅 ephemeral=true 时传递；主对话路径忽略）。题本问答不将未经服务端校验的历史拼入模型上下文。
           items:
             $ref: '#/components/schemas/FloatTurn'
         mediaKey:
@@ -9390,6 +9531,34 @@ components:
       - contentType
       - size
       - getUrl
+    ErrorPhotoExtractRequest:
+      type: object
+      required: [mediaKey]
+      properties:
+        mediaKey:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: POST /f/media 返回的当前用户图片 key；不得传图片字节或外部 URL。
+    ErrorPhotoExtraction:
+      type: object
+      required: [status, rawText, warnings]
+      properties:
+        status:
+          type: string
+          enum: [ready, needs_retake]
+        rawText:
+          type: string
+          nullable: true
+          maxLength: 4000
+          description: ready 时为可编辑的非空题面草稿；needs_retake 时为 null。不作为标准答案。
+        warnings:
+          type: array
+          maxItems: 5
+          items:
+            type: string
+            maxLength: 200
+          description: 待人工核对的公式、图形或重新拍摄提示。不返回模型估算概率。
     WorksheetExtractRequest:
       type: object
       description: 作业单照片抽取请求
