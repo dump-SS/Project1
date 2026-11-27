@@ -27,9 +27,11 @@ import {
   ChatJobAbortedError,
   ChatJobTimeoutError,
   pollChatJob,
+  sendChat,
   sendMediaChat,
 } from '@/services/chat'
 import { ApiError } from '@/services/http'
+import type { ChatStructuredPayload } from '@/types/api'
 import { collectItem } from '@/services/collection'
 import { buildSourceMap } from '@/utils/markdownSourceMap'
 import { extractWorksheet, type WorksheetItemInput } from '@/services/worksheet'
@@ -37,6 +39,7 @@ import { summarizeMedia } from '@/services/fMedia'
 import {
   genId,
   refChipWireText,
+  structuredPayloadOf,
   type ChatMessage,
   type ErrorItem,
   type RefChip,
@@ -135,7 +138,7 @@ export default function ChatPage() {
         label: HOME_CARD_TYPE_LABEL[card.type],
         text: card.display.title,
         source: 'home_card',
-        payload: (card.payload ?? null) as Record<string, unknown> | null,
+        payload: card.payload ?? null,
       },
     ])
   const addFloatRef = (text: string) =>
@@ -264,7 +267,8 @@ export default function ChatPage() {
    *
    * ## 两条路径（契约 v1.13.0）
    *
-   * - **无 mediaKey → 同步**：走下面那段 fetch，**与本轮改动前逐字相同**。
+   * - **无 mediaKey → 同步**：走 services/chat.ts 的 sendChat（apiPost），
+   *   带 structuredPayload；不在组件里直 fetch，自动复用 credentials / ApiError / A1 428 确认重试。
    * - **有 mediaKey → 异步**：`POST /chat/media` 入队拿 jobId，再轮询
    *   `GET /chat/jobs/{jobId}`。
    *
@@ -273,7 +277,7 @@ export default function ChatPage() {
    * 还要大改前端。带图是少数派路径，就该走少数派的端点。
    */
   const sendMessage = useCallback(
-    async (raw: string, mediaKey?: string) => {
+    async (raw: string, mediaKey?: string, structuredPayload?: ChatStructuredPayload) => {
       const content = raw.trim()
       if (!content || typing) return
       setMessages((prev) => [
@@ -289,7 +293,10 @@ export default function ChatPage() {
         mediaAbortRef.current = controller
         setPendingHint(MEDIA_PENDING_HINT)
         try {
-          const accepted = await sendMediaChat({ content, mediaKey }, controller.signal)
+          const accepted = await sendMediaChat(
+            { content, mediaKey, structuredPayload },
+            controller.signal,
+          )
           // pollAfterMs 由服务端下发，这里原样透传，不在前端写死间隔
           const job = await pollChatJob(accepted.jobId, {
             pollAfterMs: accepted.pollAfterMs,
@@ -347,19 +354,13 @@ export default function ChatPage() {
         return
       }
 
-      // ↓↓↓ 以下为**纯文本同步路径**，本轮改动**逐字未动**（diff 里只会是上下文行）↓↓↓
-      // ⚠️ 唯一新增：给纯文本也接上「在等」的预期提示（复用带图那套 pendingHint 机制）。
-      //    短问答是秒级，两档阈值都够不到，观感与从前完全一致；
-      //    长解释（实测 66s）才会升级文案。**请求与响应处理一行未改。**
+      // ↓↓↓ 以下为**纯文本同步路径**：请求改走 sendChat service，响应处理保持不变 ↓↓↓
+      // ⚠️ service 的 apiPost 统一带 credentials、ApiError 与 A1 的 428 出域确认/重试；
+      //    旧实现直接 fetch 会绕过这些边界。结构化 payload 作为独立字段传入，不拼进 content。
+      //    「在等」提示仍复用带图那套 pendingHint 机制，短问答观感与从前一致。
       const stopTextHint = startTextPendingHint(setPendingHint)
       try {
-        const resp = await fetch('/api/v1/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content }),
-        })
-        if (!resp.ok) throw new Error(`chat ${resp.status}`)
-        const data = await resp.json()
+        const data = await sendChat({ content, structuredPayload })
         const reply = (data && data.reply) || '（未收到回复）'
         const cards = Array.isArray(data?.cards) ? data.cards : []
         setMessages((prev) => [
@@ -604,10 +605,23 @@ export default function ChatPage() {
                   return
                 }
                 const mediaKey = mediaRefs[0]?.text
-                sendMessage(
-                  mediaKey ? composeWithoutMedia(draft, refs) : composeWithRefs(draft, refs),
-                  mediaKey,
-                )
+                const content = mediaKey
+                  ? composeWithoutMedia(draft, refs)
+                  : composeWithRefs(draft, refs)
+                // payload chip 不再贡献正文；只有结构化上下文、没有草稿时不能发空 content
+                if (!content.trim()) {
+                  setToast('请先输入想问的问题，再发送推荐卡上下文')
+                  return
+                }
+                let structuredPayload: ChatStructuredPayload | undefined
+                try {
+                  structuredPayload = structuredPayloadOf(refs)
+                } catch (err) {
+                  // 多 payload 合并语义未定义：fail-closed，不静默取第一条/覆盖
+                  setToast(err instanceof Error ? err.message : '一次只能携带一张结构化推荐卡')
+                  return
+                }
+                sendMessage(content, mediaKey, structuredPayload)
                 setRefs([])
               }}
               disabled={typing}

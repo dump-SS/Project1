@@ -33,6 +33,8 @@ import type {
   ChatJobStatus,
   ChatMediaJobAccepted,
   ChatMediaJobRequest,
+  ChatMessageRequest,
+  ChatReply,
 } from '@/types/api';
 
 /** 服务端没给或给了个离谱的值时的兜底间隔（ms）。 */
@@ -66,6 +68,15 @@ export class ChatJobTimeoutError extends Error {
 /** 任务是否已到终态（**终态必须停轮询**）。 */
 export function isChatJobTerminal(status: ChatJobStatus | undefined): boolean {
   return status === 'done' || status === 'failed';
+}
+
+/** 同步 Chat（契约 ChatMessageRequest）。走 http.ts 的 apiPost，
+ *  因此自动复用 credentials / ApiError / A1 的 428 出域确认与重试，不在组件里直 fetch。 */
+export function sendChat(
+  body: ChatMessageRequest,
+  signal?: AbortSignal,
+): Promise<ChatReply> {
+  return apiPost<ChatReply>('/chat', body, signal);
 }
 
 /** 入队一个带图 Chat 任务。202 只代表「已受理」，结果要靠轮询取。 */
