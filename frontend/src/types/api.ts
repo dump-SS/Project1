@@ -531,10 +531,25 @@ export type ChatJobStatus = 'queued' | 'processing' | 'done' | 'failed';
  */
 export type ChatJobErrorCode = 'CHAT_JOB_INTERNAL_ERROR' | 'CHAT_JOB_INTERRUPTED';
 
+/** 结构化卡片上下文（契约 ChatStructuredPayload）：系统实体引用 + 派生摘要 + 任务指令。
+ *  与纯文本引用块分开传输，不再 JSON 拼进消息正文。 */
+export interface ChatStructuredPayload {
+  refs?: Record<string, unknown> | null;
+  generated?: Record<string, unknown> | null;
+  instruction?: string | null;
+}
+
+/** 同步 Chat 请求体（契约 ChatMessageRequest 的前端使用子集）。 */
+export interface ChatMessageRequest {
+  content: string;
+  structuredPayload?: ChatStructuredPayload;
+}
+
 /** 带图异步提问请求体（契约 ChatMediaJobRequest）。mediaKey **必填**。 */
 export interface ChatMediaJobRequest {
   content: string;
   mediaKey: string;
+  structuredPayload?: ChatStructuredPayload;
 }
 
 /**
@@ -569,4 +584,10 @@ export interface ChatJob {
   errorMessage?: string | null;
   createdAt: string;
   completedAt?: string | null;
+}
+
+/** 同步 Chat 响应（契约 ChatReply）：当前前端只消费 reply / cards。 */
+export interface ChatReply {
+  reply?: string | null;
+  cards?: ChatCard[];
 }

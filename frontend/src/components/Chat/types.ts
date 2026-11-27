@@ -6,6 +6,8 @@
  * 两边读写完全一致，互相同步。
  */
 
+import type { ChatStructuredPayload } from '@/types/api'
+
 export type ChatRole = 'user' | 'ai'
 
 /** 后端 Chat 返回的结构化卡片（schemas.chat.ChatCard，D22） */
@@ -86,15 +88,28 @@ export interface RefChip {
   /** 来源标记（协议字段，F 板块可用来区分来源） */
   source?: string
   /** D22 首页推荐卡点击注入的结构化意图层（refs/generated/instruction）。
-   *  有 payload 时发送以 JSON 引用块序列化（结构化上下文），不把 payload 摊成散文拼接。 */
-  payload?: Record<string, unknown> | null
+   *  有 payload 时进独立 structuredPayload 字段，不再把 JSON 拼进消息正文。 */
+  payload?: ChatStructuredPayload | null
 }
 
-/** 引用块 → 发送时的 wire 文本。抽成纯函数便于单测（payload 注入不拼字符串）。
- *  无 payload 的旧 chip 行为与从前完全一致：`[label] text`。 */
+/** 引用块 → 消息正文行。纯文本 chip 沿用 `[label] text`；
+ *  带 payload 的 chip 返回空串（上下文走 structuredPayload，不在正文重复）。 */
 export function refChipWireText(chip: RefChip): string {
-  if (chip.payload) return `[${chip.label}] ${JSON.stringify(chip.payload)}`
+  if (chip.payload) return ''
   return `[${chip.label}] ${chip.text}`
+}
+
+/** 从 refs 栈提取唯一的结构化 payload。多个 payload 的合并语义尚未定义：
+ *  fail-closed 抛错，让调用方可见地阻止发送，绝不静默取第一条或覆盖。 */
+export function structuredPayloadOf(refs: RefChip[]): ChatStructuredPayload | undefined {
+  const payloads = refs
+    .map((r) => r.payload)
+    .filter((p): p is ChatStructuredPayload => p != null)
+  if (payloads.length === 0) return undefined
+  if (payloads.length > 1) {
+    throw new Error('一次只能携带一个 structuredPayload，请先移除多余的推荐卡')
+  }
+  return payloads[0]
 }
 
 /** 随手问浮窗·浮窗内单轮消息（只用于 ephemeral 请求的 floatContext，不回流主对话） */

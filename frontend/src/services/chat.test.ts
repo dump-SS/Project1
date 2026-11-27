@@ -30,6 +30,8 @@ import {
   getChatJob,
   isChatJobTerminal,
   pollChatJob,
+  sendChat,
+  sendMediaChat,
 } from './chat';
 
 // mock 掉 http 层：让分支逻辑与真实网络/响应解析解耦。
@@ -302,6 +304,34 @@ describe('pollChatJob · 轮询间隔（pollAfterMs）', () => {
     expect(http.apiGet).toHaveBeenCalledWith(
       `/chat/jobs/${encodeURIComponent(JOB_ID)}`,
       undefined,
+      undefined,
+    );
+  });
+});
+
+describe('结构化 refs · 请求形状', () => {
+  const payload = { refs: { planId: 'p1' }, instruction: '基于计划现状继续' };
+
+  it('同步 sendChat：structuredPayload 独立字段，不拼进 content', async () => {
+    http.apiPost.mockResolvedValue({ reply: 'ok' });
+    await sendChat({ content: '请继续', structuredPayload: payload });
+    expect(http.apiPost).toHaveBeenCalledWith(
+      '/chat',
+      { content: '请继续', structuredPayload: payload },
+      undefined,
+    );
+  });
+
+  it('带图 sendMediaChat：mediaKey 与 structuredPayload 同时传', async () => {
+    http.apiPost.mockResolvedValue({ jobId: 'job-1' });
+    await sendMediaChat({
+      content: '请继续',
+      mediaKey: 'user/u1/a.png',
+      structuredPayload: payload,
+    });
+    expect(http.apiPost).toHaveBeenCalledWith(
+      '/chat/media',
+      { content: '请继续', mediaKey: 'user/u1/a.png', structuredPayload: payload },
       undefined,
     );
   });
