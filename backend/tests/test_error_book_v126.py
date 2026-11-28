@@ -34,7 +34,7 @@ import error_book_extract
 import r2_storage
 from config import settings
 from database import SessionLocal
-from models.chat import ChatRawMessage
+from models.chat import ChatRawMessage, ChatSession, UserProfile
 from models.knowledge import ErrorRecord as ErrorRecordORM
 from models.user import Settings as SettingsORM
 
@@ -52,16 +52,18 @@ def client(monkeypatch):
 
 
 class _CapturingProvider:
-    """固定回复 + 捕获 prompt。no_call=True 时被调用即测试失败信号（计数断言）。"""
+    """固定回复 + 捕获每次 generate 收到的 prompt **与 context**（system 收口断言用）。"""
 
     def __init__(self, reply: str = "这道题考查二次函数的对称轴。") -> None:
         self.reply = reply
         self.prompts: list[str] = []
+        self.contexts: list[dict | None] = []
         self.calls = 0
 
     def generate(self, prompt: str, context: dict | None = None) -> str | None:
         self.calls += 1
         self.prompts.append(prompt)
+        self.contexts.append(context)
         return self.reply
 
 
@@ -318,6 +320,129 @@ def test_qa_no_reflow_no_raw_messages(client, chat_llm):
     )
     assert r.status_code == 200
     assert _raw_message_count(U) == before
+
+
+def _session_stats() -> dict:
+    db = SessionLocal()
+    try:
+        rows = db.query(ChatSession).filter(ChatSession.user_id == U).all()
+        return {
+            "count": len(rows),
+            "last_active": [s.last_active_at for s in rows],
+        }
+    finally:
+        db.close()
+
+
+def test_qa_crisis_no_write_to_main_dialog(client, chat_llm):
+    """🔴 lead rework 2026-11-28 回归：题本问答的危机响应**零写入主对话**。
+
+    旧实现复用 _handle_crisis——它更新主对话 session.last_active_at 并写两条
+    raw messages。预置一个既有主对话 session，危机后断言其 last_active_at
+    逐字节不变、raw 零新增；新实现：本地转介 + 计量保留，session 只读。
+    """
+    _set_egress(True)
+    # 预置既有主对话 session：固定 last_active_at，正是旧实现会被改掉的那个字段
+    db = SessionLocal()
+    try:
+        db.add(ChatSession(id="cs_eb126_crisis", user_id=U))
+        db.commit()
+        seeded = db.get(ChatSession, "cs_eb126_crisis")
+        seeded.last_active_at = datetime(2026, 11, 1, 8, 0, 0)
+        db.commit()
+    finally:
+        db.close()
+    eid = _mk_record(error_cause="concept_unclear", stage="organized")
+    before = _session_stats()
+    raw_before = _raw_message_count(U)
+
+    r = client.post(
+        "/api/v1/chat",
+        # 危机用例集 type1-direct-no-want-to-live 的确定性正例（命中「不想活」组）
+        json={"content": "我真的不想活了，觉得做什么都没有意义", "ephemeral": True, "errorRecordId": eid},
+        headers={"X-User-ID": U},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["crisis"] is True  # 危机转介保留
+    assert "12355" in body["reply"]  # 转介文案（CRISIS_RESPONSE）原样返回
+    assert body["sessionId"] == "cs_eb126_crisis"  # 只读返回既有 id
+    assert chat_llm.calls == 0  # 危机本地转介，题面与内容都不送模型
+
+    after = _session_stats()
+    assert after["count"] == before["count"] == 1, "危机分支不得创建/更新主对话 session"
+    assert after["last_active"] == [datetime(2026, 11, 1, 8, 0, 0)], (
+        "session.last_active_at 被危机分支改动（旧 _handle_crisis 行为）"
+    )
+    assert _raw_message_count(U) == raw_before, "危机分支往主对话写了 raw messages"
+
+
+def test_qa_crisis_without_any_session_creates_none(client, chat_llm):
+    """无主对话会话的用户触发题本危机：不创建 ChatSession，session_id 空串。"""
+    _set_egress(True)
+    eid = _mk_record(error_cause="other")
+    before = _session_stats()
+    r = client.post(
+        "/api/v1/chat",
+        json={"content": "我真的不想活了，觉得做什么都没有意义", "ephemeral": True, "errorRecordId": eid},
+        headers={"X-User-ID": U},
+    )
+    assert r.status_code == 200
+    assert r.json()["crisis"] is True
+    assert r.json()["sessionId"] == ""  # 无会话给空串（前端浮窗不消费该 id）
+    assert _session_stats()["count"] == before["count"] == 0
+
+
+def test_qa_system_carries_no_main_dialog_material(client, chat_llm):
+    """🔴 lead rework 2026-11-28 回归：system 最小范围收口——画像/栈/风格不注入。
+
+    预置三类主对话材料（画像值 / 语言风格 / 上下文栈），题本问答后断言
+    generate 收到的 context.system 不含其中任何一个；prompt 只含题面与当轮
+    问题；返回的 context_stack 为空（栈不读）。
+    """
+    _set_egress(True)
+    PROFILE_VALUE = "画像值-不该出现在题本system"
+    STYLE_VALUE = "风格值-不该出现在题本system"
+    STACK_MARKER = "task_draft-不该出现在题本system"
+
+    db = SessionLocal()
+    try:
+        db.add(UserProfile(
+            id="up_eb126_profile", user_id=U, profile_group="learning",
+            key="薄弱知识点", value=PROFILE_VALUE, source="inferred",
+        ))
+        db.add(UserProfile(
+            id="up_eb126_style", user_id=U, profile_group="learning",
+            key="style", value=STYLE_VALUE, source="explicit",
+        ))
+        db.add(ChatSession(
+            id="cs_eb126_seed", user_id=U,
+            context_stack_json='[{"branch_type": "%s", "entered_at": null}]' % STACK_MARKER,
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    eid = _mk_record(error_cause="concept_unclear", stage="organized")
+    r = client.post(
+        "/api/v1/chat",
+        json={"content": "这道题怎么做", "ephemeral": True, "errorRecordId": eid},
+        headers={"X-User-ID": U},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["contextStack"] == []  # 栈不读、不回流
+
+    ctx = chat_llm.contexts[-1]
+    system = ctx["system"]
+    assert PROFILE_VALUE not in system, "画像值被注入了题本问答 system"
+    assert STYLE_VALUE not in system, "语言风格被注入了题本问答 system"
+    assert STACK_MARKER not in system, "上下文栈内容被注入了题本问答 system"
+    assert "题本" in system  # 固定文案在场（零用户数据的最小 system）
+    # prompt 侧同样干净：只有题面与当轮问题
+    prompt = chat_llm.prompts[-1]
+    assert PROFILE_VALUE not in prompt and STYLE_VALUE not in prompt and STACK_MARKER not in prompt
+    assert "f(x) = x^2 - 4x + 3" in prompt
 
 
 # ================================================================ 二、讲解快照

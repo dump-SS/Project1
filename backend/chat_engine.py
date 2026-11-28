@@ -1146,8 +1146,12 @@ def handle_error_record_qa(
       errorRecordId 描述里的硬清单，不是风格建议；
     - **floatContext 不拼入**：契约 floatContext 描述「题本问答不将未经服务端
       校验的历史拼入模型上下文」——本轮只答本题，不带浮窗历史；
-    - **画像 + 上下文栈单向继承**（与普通浮窗同构）：它们是服务端自己的派生
-      数据，不在禁送清单；不回流、不入栈、不出卡的性质与浮窗一致；
+    - **system 最小范围收口**（lead rework 2026-11-28）：画像 / 上下文栈 / 语言
+      风格等主对话材料**一律不注入**——system 是固定文案、零用户数据；
+      进 prompt 的只有题面与当轮问题；
+    - **危机分支不写主对话**（lead rework 2026-11-28）：不复用 `_handle_crisis`
+      （它更新主对话 `session.last_active_at` 并写两条 raw messages）；题本危机
+      只本地转介 + 计量，session 只读（无则空串），零写入；
     - **归属与授权在路由层完成**（routes/chat.py）：查到本人未删记录（否则 404）、
       过 A1 门控（否则 428）后才进本函数——这里拿到的必是已授权的记录，
       ``data_class`` 因此取 ``user_error_content``（独立 generate 调用点、字面量
@@ -1159,17 +1163,39 @@ def handle_error_record_qa(
     content = (content or "").strip()
     crisis = crisis_check(content, user_id=user_id)
     if crisis.is_crisis:
+        # 计量保留（lead rework 2026-11-28）：l2_semantic 本地分类的消耗照记，
+        # 与浮窗同一口径（估算兜底，不与真实行重复）。
         if crisis.layer == "l2_semantic" and crisis.usage != (0, 0) and not recorded_real_usage():
             _record_usage(db, user_id, content, CRISIS_RESPONSE)
-        return _handle_crisis(db, user_id, content, crisis)
+        db.commit()
+        # 🔴 不回流（lead rework 2026-11-28）：刻意**不复用 _handle_crisis**——
+        # 它会更新主对话 session.last_active_at 并写两条 raw messages，题本问答
+        # 的危机响应必须零写入。session 只读：无主对话会话给空串（前端在浮窗
+        # 不消费该 id），绝不创建/更新 ChatSession、绝不 _persist_raw。
+        existing = _latest_session(db, user_id)
+        return ChatReply(
+            reply=CRISIS_RESPONSE,
+            intent="emotional",
+            crisis=True,
+            cards=[],
+            session_id=existing.id if existing is not None else "",
+            context_stack=[],
+        )
 
     intent = detect_intent(content, None)
     safe = sanitize_text(content) or content
+    # 只拿 session_id（ChatReply 形状需要）；_get_or_create_session 对已有会话
+    # 是只读返回、不更新活跃时间，对全新用户创建空壳行（无任何消息内容）——
+    # 与普通浮窗正常路径同构；raw messages 两条路径都不写。
     session = _get_or_create_session(db, user_id)
-    stack = _load_stack(session)
-    profile_rows = _load_profile(db, user_id, _intent_to_profile_groups(intent))
-    system = _build_system_prompt(profile_rows, stack)
-    system += "\n\n" + _format_style(_load_style(db, user_id))
+
+    # 🔴 system 最小范围收口（lead rework 2026-11-28）：固定文案、零用户数据。
+    # 刻意不调 _load_profile / _load_stack / _load_style——画像、上下文栈、语言
+    # 风格都是主对话材料，题本问答只带题面与当轮问题（回归测试钉死）。
+    system = (
+        "你是中学学习助手。用户正在看自己题本里的一道题，就这道题向你提问。"
+        "不要出卡片、不要建议跳转/建目标/开始专注等操作，只回答与这道题相关的问题。"
+    )
 
     # 只有服务端读出的题面 + 本轮问题；floatContext / structuredPayload 不进来
     lines = [
@@ -1216,7 +1242,7 @@ def handle_error_record_qa(
         crisis=False,
         cards=[],
         session_id=session.id,
-        context_stack=stack,
+        context_stack=[],  # 最小范围收口：不读主对话栈（栈只属于主对话 prompt）
     )
 
 
