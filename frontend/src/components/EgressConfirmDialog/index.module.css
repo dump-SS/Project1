@@ -3,13 +3,13 @@
 .mask {
   position: fixed;
   inset: 0;
-  z-index: 300;
+  z-index: 1100; /* Ant Modal 默认 1000：拍照场景 Modal 内触发的 428 弹窗必须可见可点（lead rework 2026-11-29） */
   background: color-mix(in srgb, var(--text-primary) 32%, transparent);
 }
 
 .dialog {
   position: fixed;
-  z-index: 301;
+  z-index: 1101; /* 同上，压过 Ant Modal；若 dev8 侧有更高层组件需协商 */
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);

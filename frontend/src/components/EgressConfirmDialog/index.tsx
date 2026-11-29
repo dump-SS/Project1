@@ -8,14 +8,27 @@
  * v1.26.0（2026-11-29 lead 派单）：题本受限问答的场景是**文字题面**不是照片——
  * 弹窗按事件 detail.scene 切文案（photo 照片 / error_book_text 题面），
  * 授权语义不变：同一开关、同一 `X-Egress-Confirm: 1` 一次性确认。
+ *
+ * 第二轮联调返工收口（2026-11-29 lead rework）：
+ * - **选择与请求身份绑定**：事件 detail 带 `id`（该请求在确认队列里的身份），
+ *   所有结算走 `resolveEgressConfirmFor(id, ok)`。`onContinue` 在开始时捕获
+ *   当时的 id，异步保存开关完成后用**捕获值**结算——期间遮罩点击若已把该
+ *   请求取消并推进队列，旧回调会因 id 不是队首而被模块忽略（修复
+ *   「旧保存完成时 finish(true) 误确认下一请求」的竞态）；
+ * - **层级**：z-index 提到 1100/1101——Ant Modal 默认 1000，原 300/301 会被
+ *   压在下面（拍照场景 Modal 内触发的 428 弹窗必须可见可点）；
+ * - **焦点接管**：弹窗打开时把焦点移到主按钮，aria-modal 语义落地；
+ * - 监听 `EGRESS_CONFIRM_CLOSE_EVENT`：队列被动清空（最后一个等待请求被
+ *   abort）时收起弹窗——没有可结算的请求了，不能留一个悬空弹窗。
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import Toast from '@/components/Toast'
 import { updateSettings } from '@/services/settings'
 import {
+  EGRESS_CONFIRM_CLOSE_EVENT,
   EGRESS_CONFIRM_EVENT,
-  resolveEgressConfirm,
+  resolveEgressConfirmFor,
   type EgressConfirmScene,
 } from '@/services/egressConfirm'
 import styles from './index.module.css'
@@ -38,24 +51,50 @@ export default function EgressConfirmDialog() {
   const [remember, setRemember] = useState(false)
   const [saving, setSaving] = useState(false)
   const [toast, setToast] = useState('')
+  /** 当前展示的请求身份（队列 id）。ref 而非 state：结算回调要拿最新值且不重渲染。 */
+  const currentIdRef = useRef<number | null>(null)
+  const primaryRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     const onAsk = (e: Event) => {
-      const detail = (e as CustomEvent<{ scene?: EgressConfirmScene }>).detail
+      const detail = (e as CustomEvent<{ scene?: EgressConfirmScene; id?: number }>).detail
       setScene(detail?.scene === 'error_book_text' ? 'error_book_text' : 'photo')
+      currentIdRef.current = typeof detail?.id === 'number' ? detail.id : null
       setRemember(false)
       setOpen(true)
     }
+    const onClose = () => {
+      setOpen(false)
+    }
     window.addEventListener(EGRESS_CONFIRM_EVENT, onAsk)
-    return () => window.removeEventListener(EGRESS_CONFIRM_EVENT, onAsk)
+    window.addEventListener(EGRESS_CONFIRM_CLOSE_EVENT, onClose)
+    return () => {
+      window.removeEventListener(EGRESS_CONFIRM_EVENT, onAsk)
+      window.removeEventListener(EGRESS_CONFIRM_CLOSE_EVENT, onClose)
+    }
   }, [])
 
-  const finish = (ok: boolean) => {
+  // 焦点接管：弹窗出现时把焦点交给主按钮（aria-modal 的键盘语义落地）。
+  // open 翻转时 dialog 节点已随本次提交挂载，直接 focus（jsdom 无 rAF 也不受影响）。
+  useEffect(() => {
+    if (open) {
+      primaryRef.current?.focus()
+    }
+  }, [open])
+
+  /** 按**捕获的请求身份**结算——id 不再是队首时模块会忽略，旧回调无害化。 */
+  const finishFor = (id: number | null, ok: boolean) => {
     setOpen(false)
-    resolveEgressConfirm(ok)
+    if (id !== null) {
+      resolveEgressConfirmFor(id, ok)
+    }
   }
 
   const onContinue = async () => {
+    // 🔴 竞态修复核心：进函数时捕获身份。异步保存期间遮罩点击可能已把本请求
+    // 结算掉并推进队列——保存完成后的这个 finish(true) 若还用「最新 id」就会
+    // 误确认下一个请求；用捕获值则模块按 id 核对，不是队首直接忽略。
+    const myId = currentIdRef.current
     if (remember) {
       setSaving(true)
       try {
@@ -68,7 +107,7 @@ export default function EgressConfirmDialog() {
         setSaving(false)
       }
     }
-    finish(true)
+    finishFor(myId, true)
   }
 
   if (!open) {
@@ -77,7 +116,11 @@ export default function EgressConfirmDialog() {
 
   return (
     <>
-      <div className={styles.mask} role="presentation" onClick={() => finish(false)} />
+      <div
+        className={styles.mask}
+        role="presentation"
+        onClick={() => finishFor(currentIdRef.current, false)}
+      />
       <div
         className={styles.dialog}
         role="dialog"
@@ -104,10 +147,21 @@ export default function EgressConfirmDialog() {
           <span>以后照片和题目文字都直接发给 AI，不再问我（可以在设置里改回来）</span>
         </label>
         <div className={styles.actions}>
-          <button type="button" className={styles.cancel} onClick={() => finish(false)} disabled={saving}>
+          <button
+            type="button"
+            className={styles.cancel}
+            onClick={() => finishFor(currentIdRef.current, false)}
+            disabled={saving}
+          >
             取消
           </button>
-          <button type="button" className={styles.primary} onClick={onContinue} disabled={saving}>
+          <button
+            type="button"
+            ref={primaryRef}
+            className={styles.primary}
+            onClick={onContinue}
+            disabled={saving}
+          >
             {saving ? '保存中…' : '继续'}
           </button>
         </div>

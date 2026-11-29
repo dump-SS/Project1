@@ -105,7 +105,7 @@ async function fetchWithEgressConfirm(
     | null;
   if (body?.error?.code !== EGRESS_CONFIRM_REQUIRED) return first;
 
-  const ok = await requestEgressConfirm(scene);
+  const ok = await requestEgressConfirm(scene, init.signal);
   if (!ok) {
     throw new ApiError(428, EGRESS_CONFIRM_REQUIRED, '已取消');
   }
