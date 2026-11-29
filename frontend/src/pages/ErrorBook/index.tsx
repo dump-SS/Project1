@@ -150,18 +150,20 @@ const loadErrors = async (s: Subject): Promise<ErrorItem[]> => {
   }
 };
 
-/** 新增错题：优先走后端，失败退回 localStorage */
-const saveError = async (s: Subject, item: ErrorItem): Promise<void> => {
+/** 新增错题：优先走后端，失败退回 localStorage。成功时返回后端 errorId（本地 genId 只是临时键）。 */
+const saveError = async (s: Subject, item: ErrorItem): Promise<string | null> => {
   try {
-    await createErrorRecord({
+    const saved = await createErrorRecord({
       subject: s,
       rawText: item.questionText,
       errorType: item.reason,
     });
+    return saved.errorId;
   } catch {
     const list = readErrorsLocal(s);
     list.unshift(item);
     localStorage.setItem(storageKey(s), JSON.stringify(list));
+    return null;
   }
 };
 
@@ -243,8 +245,8 @@ function ErrorBookInner({ messageApi }: ErrorBookProps) {
         createdAt: Date.now(),
         snapshot: null,
       };
-      await saveError(subject, item);
-      const next = [item, ...list];
+      const saved = await saveError(subject, item);
+      const next = [{ ...item, id: saved ?? item.id }, ...list];
       setList(next);
       form.resetFields();
       setMatchResult(null);
