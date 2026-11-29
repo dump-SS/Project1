@@ -98,7 +98,10 @@ export default function EgressConfirmDialog() {
             onChange={(e) => setRemember(e.target.checked)}
             disabled={saving}
           />
-          <span>以后直接识别，不用再问我（可以在设置里改回来）</span>
+          {/* 保存的是照片与文字题面**共享**的同一个开关（knowledgeAiEgressEnabled），
+              勾选文案必须写明作用范围与可撤回（lead rework 2026-11-29 收口②）——
+              不能只说「直接识别」让用户以为只对当前这种内容生效。 */}
+          <span>以后照片和题目文字都直接发给 AI，不再问我（可以在设置里改回来）</span>
         </label>
         <div className={styles.actions}>
           <button type="button" className={styles.cancel} onClick={() => finish(false)} disabled={saving}>

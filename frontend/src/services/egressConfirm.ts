@@ -27,24 +27,58 @@ export const EGRESS_CONFIRM_REQUIRED = 'EGRESS_CONFIRM_REQUIRED'
  */
 export type EgressConfirmScene = 'photo' | 'error_book_text'
 
-let resolver: ((ok: boolean) => void) | null = null
+/**
+ * 等待弹窗选择的请求队列（lead rework 2026-11-29 收口①）。
+ *
+ * 旧实现是单个 `resolver` 变量：两个请求接连 428 时，后一个 `requestEgressConfirm`
+ * 会覆盖 `resolver`，前一个 Promise **永远 pending**（该请求永不结束、组件永远
+ * loading），且确认结果可能张冠李戴。改为 FIFO 队列：
+ *
+ * - 每个请求入队，队首先弹（事件带自己的 scene → 弹窗文案与该请求对应）；
+ * - 用户选择后 resolve 队首并出队，队里还有就接着弹下一个（文案切到下一个场景）；
+ * - **所有 Promise 都能结束**（选了就 settle），没有任何请求被静默覆盖。
+ */
+interface PendingConfirm {
+  scene: EgressConfirmScene
+  resolve: (ok: boolean) => void
+}
 
-/** 等用户在弹窗里做选择。同一时刻只允许一个（后端请求是串行触发的）。
- *  scene 由调用方声明（apiPost 的 egressScene 参数透传），决定弹窗文案。 */
+const queue: PendingConfirm[] = []
+
+/** 把队首弹出去（事件带队首的 scene，弹窗文案随之切换）。 */
+function announceHead(): void {
+  const head = queue[0]
+  if (!head || typeof window === 'undefined') return
+  window.dispatchEvent(
+    new CustomEvent(EGRESS_CONFIRM_EVENT, { detail: { scene: head.scene } }),
+  )
+}
+
+/** 等用户在弹窗里做选择。并发请求按序排队，各自文案对应各自的确认结果。
+ *  队列空时本请求立即弹窗；已有等待者时静默入队，轮到它才弹。 */
 export function requestEgressConfirm(scene: EgressConfirmScene = 'photo'): Promise<boolean> {
   return new Promise((resolve) => {
-    resolver = resolve
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent(EGRESS_CONFIRM_EVENT, { detail: { scene } }),
-      )
+    queue.push({ scene, resolve })
+    // 只有自己成为队首（之前没有任何等待者）才派发弹窗事件；
+    // 否则等 resolveEgressConfirm 出队后接管（防止后入者覆盖在前的弹窗）。
+    if (queue.length === 1) {
+      announceHead()
     }
   })
 }
 
-/** 弹窗选择结果：true = 本次继续，false = 取消。 */
+/** 弹窗选择结果：true = 本次继续，false = 取消。只作用于**当前队首**；
+ *  队列里还有等待者时接着弹下一个（文案切到它自己的 scene）。 */
 export function resolveEgressConfirm(ok: boolean): void {
-  const pending = resolver
-  resolver = null
-  pending?.(ok)
+  const head = queue.shift()
+  if (!head) return
+  head.resolve(ok)
+  if (queue.length > 0) {
+    announceHead()
+  }
+}
+
+/** 测试辅助：当前排队中的请求数（非导出契约，勿在业务代码使用）。 */
+export function _pendingCountForTest(): number {
+  return queue.length
 }
