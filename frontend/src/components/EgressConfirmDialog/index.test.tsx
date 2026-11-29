@@ -145,4 +145,90 @@ describe('EgressConfirmDialog 竞态收口', () => {
     await act(async () => {}); // flush：Dialog 收到关闭事件
     expect(screen.queryByRole('dialog')).toBeNull(); // 不留悬空弹窗
   });
+
+  // ---------- 四轮收口（lead 2026-11-29 22:40）：savingId 生命周期 ----------
+
+  it('🔴 不勾「以后」连续确认两次：按钮始终可点，settings 零调用', async () => {
+    render(<EgressConfirmDialog />);
+    const events = eventLog();
+    const p1 = requestEgressConfirm('photo');
+    const p2 = requestEgressConfirm('error_book_text');
+    await act(async () => {}); // flush：第一张渲染
+
+    // 第一次：默认不勾 → 直接继续
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    await act(async () => {});
+    await expect(p1).resolves.toBe(true);
+    expect(events.map((e) => e.scene)).toEqual(['photo', 'error_book_text']); // 第二张接上
+
+    // 第二张：按钮**可点**（不勾路径不得残留 savingId）
+    const btn2 = screen.getByRole('button', { name: '继续' }) as HTMLButtonElement;
+    expect(btn2.disabled).toBe(false);
+    fireEvent.click(btn2);
+    await act(async () => {});
+    await expect(p2).resolves.toBe(true);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(updateSettings).not.toHaveBeenCalled(); // 没勾「以后」就绝不该 PATCH
+  });
+
+  it('🔴 队列清空后重新触发：新弹窗不被残留 savingId 卡死', async () => {
+    render(<EgressConfirmDialog />);
+    const events = eventLog();
+    const p1 = requestEgressConfirm('photo');
+    await act(async () => {});
+    fireEvent.click(screen.getByRole('button', { name: '继续' })); // 不勾直接继续
+    await act(async () => {});
+    await expect(p1).resolves.toBe(true);
+    expect(screen.queryByRole('dialog')).toBeNull(); // 队列清空，弹窗已收
+
+    // 队列清空后再来一个新请求（模拟用户稍后在别处再次触发 428）
+    const p2 = requestEgressConfirm('error_book_text');
+    await act(async () => {}); // flush：新弹窗打开
+    expect(screen.getByRole('dialog')).toBeTruthy();
+
+    // 🔴 若上一轮残留 savingId，这里继续/取消/勾选会全部 disabled——死 UI
+    const btn = screen.getByRole('button', { name: '继续' }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    fireEvent.click(btn);
+    await act(async () => {});
+    await expect(p2).resolves.toBe(true);
+    void events;
+  });
+
+  it('🔴 旧保存挂起时第二张仍可操作；被取消的旧回调不弹误导 toast', async () => {
+    // 保存**必然失败**：若旧回调不被身份守卫，会弹「设置没保存，下次还会问你」
+    // 的误导 toast（该请求其实早被遮罩取消了，用户没拿到持久授权）
+    vi.mocked(updateSettings).mockRejectedValue(new Error('network down'));
+
+    render(<EgressConfirmDialog />);
+    const events = eventLog();
+    const p1 = requestEgressConfirm('photo'); // 勾选继续 → PATCH 挂起（reject 未到）
+    const p2 = requestEgressConfirm('error_book_text');
+    await act(async () => {});
+
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: '继续' })); // 进入保存挂起
+    // PATCH 尚未返回，遮罩取消第一张并推进队列
+    fireEvent.click(document.querySelector('[role="presentation"]')!);
+    await act(async () => {}); // flush：第二张接上
+
+    // 🔴 第二张必须立即可操作（saving 只对当前展示 id 生效）
+    const btn2 = screen.getByRole('button', { name: '继续' }) as HTMLButtonElement;
+    expect(btn2.disabled).toBe(false);
+    expect(screen.queryByText('设置没保存，下次还会问你')).toBeNull(); // 误导 toast 未弹
+
+    // 用户确认第二张
+    fireEvent.click(btn2);
+    await act(async () => {});
+    await expect(p2).resolves.toBe(true);
+
+    // 旧保存这时才 reject：旧回调 finishFor 身份不匹配被忽略，误导 toast 不得出现
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await expect(p1).resolves.toBe(false);
+    expect(screen.queryByText('设置没保存，下次还会问你')).toBeNull();
+    void events;
+  });
 });

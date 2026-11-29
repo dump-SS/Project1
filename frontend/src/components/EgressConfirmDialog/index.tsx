@@ -57,7 +57,9 @@ export default function EgressConfirmDialog() {
   /** 当前展示的请求身份（队列 id）。ref 而非 state：结算回调要拿最新值且不重渲染。 */
   const currentIdRef = useRef<number | null>(null)
   const primaryRef = useRef<HTMLButtonElement>(null)
-  const saving = savingId !== null
+  /** saving 只对**当前展示的请求**生效（lead 四轮收口）：保存挂起期间若遮罩
+   *  取消推进了队列，第二张弹窗不能被旧请求的 savingId 卡成不可操作。 */
+  const saving = savingId !== null && savingId === currentIdRef.current
 
   useEffect(() => {
     const onAsk = (e: Event) => {
@@ -93,9 +95,9 @@ export default function EgressConfirmDialog() {
    *    弹窗保留给当前请求（lead rework 三轮收口）。
    *  这里刻意**不 setOpen(false)**：结算的可能不是当前展示那张——即使 id
    *  校验通过，盲目关窗也会和紧随的 announceHead 竞态，把下一张藏掉。 */
-  const finishFor = (id: number | null, ok: boolean) => {
-    if (id === null) return
-    resolveEgressConfirmFor(id, ok)
+  const finishFor = (id: number | null, ok: boolean): boolean => {
+    if (id === null) return false
+    return resolveEgressConfirmFor(id, ok)
   }
 
   const onContinue = async () => {
@@ -103,21 +105,33 @@ export default function EgressConfirmDialog() {
     // 结算掉并推进队列——保存完成后的这个 finish(true) 若还用「最新 id」就会
     // 误确认下一个请求；用捕获值则模块按 id 核对，不是队首直接忽略。
     const myId = currentIdRef.current
-    setSavingId(myId)
-    if (remember) {
-      try {
-        await updateSettings({ knowledgeAiEgressEnabled: true })
-      } catch {
-        // 保存失败**不阻断本次**：单次授权已经成立，照片仍可识别。
-        // 但必须让用户知道「下次还会问」，不能静默——这正是 A1 的要求。
-        setToast('设置没保存，下次还会问你')
-      } finally {
-        // 只清**自己的** savingId：若本请求已被遮罩取消、弹窗已切到下一张，
-        // 这里恢复的是中性态（下一张的按钮可点），而不是把下一张标成保存中
-        setSavingId((cur) => (cur === myId ? null : cur))
-      }
+    // 🔴 四轮收口（lead 2026-11-29）：**只在实际 PATCH 时标记保存**。
+    // 上一版无条件 setSavingId(myId)、只有 remember=true 才在 finally 清空——
+    // 默认不勾直接继续会残留 savingId，后续弹窗（含队列下一张与队列清空后
+    // 重新打开）的继续/取消/勾选全部 disabled，弹窗成死 UI。
+    if (!remember) {
+      finishFor(myId, true)
+      return
     }
-    finishFor(myId, true)
+    setSavingId(myId)
+    let saveFailed = false
+    try {
+      await updateSettings({ knowledgeAiEgressEnabled: true })
+    } catch {
+      // 保存失败**不阻断本次**：单次授权已经成立，照片仍可识别。
+      // 但必须让用户知道「下次还会问」，不能静默——这正是 A1 的要求。
+      saveFailed = true
+    }
+    // 收尾只清**自己的** savingId：若本请求已被遮罩取消、弹窗已切到下一张，
+    // 这里恢复的是中性态（下一张的按钮可点），而不是把下一张标成保存中
+    setSavingId((cur) => (cur === myId ? null : cur))
+    const settled = finishFor(myId, true)
+    // 误导 toast 守卫：保存失败的提示只在**本次继续真的生效**（结算成功）时
+    // 弹——若本请求早被遮罩取消（settled=false），用户并没有拿到持久授权，
+    // 「下次还会问你」就是误导。
+    if (saveFailed && settled) {
+      setToast('设置没保存，下次还会问你')
+    }
   }
 
   if (!open) {
