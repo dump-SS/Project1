@@ -18,6 +18,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Modal, theme as antdTheme } from 'antd';
 import ReactMarkdown from 'react-markdown';
+import ErrorBookQaPanel from '@/components/ErrorBook/QaPanel';
 import ErrorPhotoEntry from '@/components/ErrorPhotoEntry';
 import ErrorPhotoPreview from '@/components/ErrorPhotoPreview';
 import KnowledgeGraphView from './Graph';
@@ -91,6 +92,7 @@ export default function Knowledge() {
 
   const [graphOpen, setGraphOpen] = useState(false);
   const [photoOpen, setPhotoOpen] = useState(false);
+  const [qaErrorId, setQaErrorId] = useState<string | null>(null);
 
   /* ---------------- 搜题（D24 三态）+ 讲解（D52 两态） ---------------- */
   const [searchText, setSearchText] = useState('');
@@ -694,6 +696,27 @@ export default function Knowledge() {
                     </div>
                   </div>
                   <ErrorPhotoPreview mediaKey={item.mediaKey} />
+                  {qaErrorId === item.errorId ? (
+                    <ErrorBookQaPanel
+                      errorId={item.errorId}
+                      questionText={item.rawText}
+                      initialSnapshot={item.explanationSnapshot?.text}
+                      onSnapshotSaved={(text) => {
+                        setBook((prev) => prev.map((row) => row.errorId === item.errorId
+                          ? { ...row, explanationSnapshot: { text } }
+                          : row));
+                      }}
+                      onClose={() => setQaErrorId(null)}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="kb-btn-ghost"
+                      onClick={() => setQaErrorId(item.errorId)}
+                    >
+                      带题问 AI
+                    </button>
+                  )}
 
                   {/* 返考淡化「组卷」措辞：这里叫复习 / 小测（D48） */}
                   {reviewingId === item.errorId ? (
