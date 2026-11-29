@@ -1,0 +1,33 @@
+/* 原图预览：语义 token；失败态只是一行提示，不占主流程。 */
+
+.figure {
+  margin: var(--sp-3, 12px) 0 0;
+  padding: var(--sp-2, 8px);
+  background: var(--bg-page);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-control, 6px);
+}
+
+.figure img {
+  display: block;
+  max-width: 100%;
+  max-height: 220px;
+  margin: 0 auto;
+  object-fit: contain;
+  border-radius: var(--r-control, 6px);
+}
+
+.figure figcaption,
+.note {
+  margin-top: var(--sp-1, 4px);
+  font-size: var(--fs-sm, 13px);
+  line-height: var(--lh-list, 1.6);
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.note {
+  padding: var(--sp-2, 8px);
+  border: 1px dashed var(--border-hairline-strong);
+  border-radius: var(--r-control, 6px);
+}

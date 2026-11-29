@@ -23,6 +23,16 @@ export type ErrorCause =
 /** 主观意图（契约 ErrorIntent） */
 export type ErrorIntent = 'review' | 'good' | 'typical' | 'doubtful';
 
+/** 整理状态（契约 ErrorRecordStage）：只用于展示/筛选，不限制题目查看、分组或复习 */
+export type ErrorRecordStage = 'raw' | 'organized';
+
+/** 拍照抽取结果（契约 ErrorPhotoExtraction）。ready 时 rawText 是可编辑草稿；needs_retake 时为 null */
+export interface ErrorPhotoExtraction {
+  status: 'ready' | 'needs_retake';
+  rawText: string | null;
+  warnings: string[];
+}
+
 export const ERROR_CAUSE_LABEL: Record<ErrorCause, string> = {
   concept_unclear: '概念不清',
   calculation_error: '计算失误',
@@ -63,9 +73,9 @@ export interface ErrorRecord {
   intent?: ErrorIntent | null;
   /** D49 来源考试 */
   sourceExamId?: string | null;
-  /** v1.26.0 整理状态：raw / organized；老记录后端读时推导（不影响查看与复习） */
-  stage?: 'raw' | 'organized';
-  /** v1.26.0 可选原图附件 key（只读展示；原图删除不影响题面与复习，D55） */
+  /** 整理状态；老记录未存时由后端按错因/意图推导 */
+  stage?: ErrorRecordStage;
+  /** 可选本人原图附件；原图删除不影响文字内容与复习 */
   mediaKey?: string | null;
   /** v1.26.0 讲解快照：用户显式保存的可见讲解纯文本（重开仍可读） */
   explanationSnapshot?: { text: string } | null;
@@ -82,6 +92,10 @@ export interface ErrorRecordCreate {
   errorCause?: ErrorCause;
   intent?: ErrorIntent;
   sourceExamId?: string;
+  /** 可省略：有错因或明确意图默认 organized，否则 raw；显式 organized 须已有错因或意图 */
+  stage?: ErrorRecordStage;
+  /** 可选本人原图附件；保存前由后端验证归属与存在性 */
+  mediaKey?: string;
 }
 
 export interface ErrorRecordUpdate {
@@ -118,6 +132,14 @@ export function fetchErrorBook(params: {
 /** POST /error-book 录入 */
 export function createErrorRecord(payload: ErrorRecordCreate): Promise<ErrorRecord> {
   return apiPost('/error-book', payload);
+}
+
+/** POST /f/error-book/extract：抽取可编辑草稿；A1 428 由 apiPost 统一确认/重试。 */
+export function extractErrorRecordPhoto(
+  mediaKey: string,
+  signal?: AbortSignal,
+): Promise<ErrorPhotoExtraction> {
+  return apiPost('/f/error-book/extract', { mediaKey }, signal);
 }
 
 /** GET /error-book/{id} 详情 */

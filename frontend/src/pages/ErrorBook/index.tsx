@@ -20,6 +20,7 @@ import {
   Skeleton,
 } from 'antd';
 import {
+  CameraOutlined,
   PlusOutlined,
   FileTextOutlined,
   BulbOutlined,
@@ -27,6 +28,8 @@ import {
   CommentOutlined,
 } from '@ant-design/icons';
 import ErrorBookQaPanel from '@/components/ErrorBook/QaPanel';
+import ErrorPhotoEntry from '@/components/ErrorPhotoEntry';
+import ErrorPhotoPreview from '@/components/ErrorPhotoPreview';
 import {
   generateKnowledgeSummary,
   parseError,
@@ -60,6 +63,10 @@ interface ErrorItem {
   createdAt: number;
   /** v1.26.0 讲解快照（用户显式保存的可见讲解）；null = 尚未保存过 */
   snapshot: string | null;
+  /** 可选原图附件（v1.26.0）；原图删除不影响文字 */
+  mediaKey?: string | null;
+  /** 整理状态只做展示，不限制查看/编辑/复习 */
+  stage?: 'raw' | 'organized';
 }
 
 const SUBJECT_TABS: { key: Subject; label: string }[] = [
@@ -130,6 +137,8 @@ const toItem = (r: ApiErrorRecord): ErrorItem => ({
   status: r.status === 'resolved' ? 'resolved' : 'open',
   createdAt: new Date(r.createdAt).getTime(),
   snapshot: r.explanationSnapshot?.text ?? null,
+  mediaKey: r.mediaKey,
+  stage: r.stage,
 });
 
 /** 拉取某学科错题（替换原 localStorage readErrors） */
@@ -199,6 +208,7 @@ interface ErrorBookProps {
 function ErrorBookInner({ messageApi }: ErrorBookProps) {
   const [subject, setSubject] = useState<Subject>('SX');
   const [formOpen, setFormOpen] = useState(false);
+  const [photoOpen, setPhotoOpen] = useState(false);
   const [list, setList] = useState<ErrorItem[]>([]);
   const [form] = Form.useForm<{
     questionText: string;
@@ -438,6 +448,13 @@ function ErrorBookInner({ messageApi }: ErrorBookProps) {
           >
             {formOpen ? '收起录入' : '录入错题'}
           </Button>
+          <Button
+            icon={<CameraOutlined />}
+            onClick={() => setPhotoOpen(true)}
+            className="eb-toggle-btn"
+          >
+            拍照录入
+          </Button>
         </div>
 
         <Tabs
@@ -600,8 +617,14 @@ function ErrorBookInner({ messageApi }: ErrorBookProps) {
                         {k}
                       </span>
                     ))}
+                    {item.stage && (
+                      <span className="eb-kp-tag">
+                        {item.stage === 'organized' ? '已整理' : '待整理'}
+                      </span>
+                    )}
                     <span className="eb-card-time">{relativeTime(item.createdAt)}</span>
                   </div>
+                  <ErrorPhotoPreview mediaKey={item.mediaKey} />
                   <div className="eb-card-actions">
                     <Button
                       loading={summary?.loading}
@@ -758,6 +781,25 @@ function ErrorBookInner({ messageApi }: ErrorBookProps) {
           </Form>
         )}
       </Modal>
+
+      <ErrorPhotoEntry
+        open={photoOpen}
+        onClose={() => setPhotoOpen(false)}
+        initialSubject={subject}
+        onSaved={(record) => {
+          const nextSubject = SUBJECT_TABS.find((tab) => tab.key === record.subject)?.key;
+          if (!nextSubject) {
+            messageApi.success('已保存到其他学科，可在知识页查看');
+            return;
+          }
+          if (nextSubject === subject) {
+            void loadErrors(nextSubject).then(setList);
+          } else {
+            setSubject(nextSubject);
+          }
+          messageApi.success('拍照录入已保存');
+        }}
+      />
     </>
   );
 }

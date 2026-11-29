@@ -18,6 +18,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Modal, theme as antdTheme } from 'antd';
 import ReactMarkdown from 'react-markdown';
+import ErrorPhotoEntry from '@/components/ErrorPhotoEntry';
+import ErrorPhotoPreview from '@/components/ErrorPhotoPreview';
 import KnowledgeGraphView from './Graph';
 import {
   fetchKnowledgeSubjects,
@@ -88,6 +90,7 @@ export default function Knowledge() {
   const [reviewingId, setReviewingId] = useState<string | null>(null);
 
   const [graphOpen, setGraphOpen] = useState(false);
+  const [photoOpen, setPhotoOpen] = useState(false);
 
   /* ---------------- 搜题（D24 三态）+ 讲解（D52 两态） ---------------- */
   const [searchText, setSearchText] = useState('');
@@ -593,6 +596,13 @@ export default function Knowledge() {
         <section className="kb-section glass">
           <header className="kb-section-header">
             <h2 className="kb-section-title">题本</h2>
+            <button
+              type="button"
+              className="kb-btn-ghost"
+              onClick={() => setPhotoOpen(true)}
+            >
+              拍照录入题本
+            </button>
             <span className="kb-detail-faint">
               只有意图、无错因的是 star 题——照样复习，但不计入掌握度
             </span>
@@ -676,8 +686,14 @@ export default function Knowledge() {
                       {item.sourceExamId && (
                         <span className="kb-tag">来自考试</span>
                       )}
+                      {item.stage && (
+                        <span className="kb-tag">
+                          {item.stage === 'organized' ? '已整理' : '待整理'}
+                        </span>
+                      )}
                     </div>
                   </div>
+                  <ErrorPhotoPreview mediaKey={item.mediaKey} />
 
                   {/* 返考淡化「组卷」措辞：这里叫复习 / 小测（D48） */}
                   {reviewingId === item.errorId ? (
@@ -882,6 +898,22 @@ export default function Knowledge() {
           }}
         />
       </Modal>
+
+      <ErrorPhotoEntry
+        open={photoOpen}
+        onClose={() => setPhotoOpen(false)}
+        initialSubject={subjectCode === 'ALL' ? 'SX' : subjectCode}
+        onSaved={(record) => {
+          // 新录入可能是 raw/无错因，清掉筛选让它立刻可见，避免以为保存失败
+          setCauseFilter(null)
+          setIntentFilter(null)
+          if (subjectCode !== 'ALL' && subjectCode !== record.subject) {
+            setSubjectCode(record.subject)
+          } else {
+            setBook((prev) => [record, ...prev.filter((item) => item.errorId !== record.errorId)])
+          }
+        }}
+      />
     </>
   );
 }
