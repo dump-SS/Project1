@@ -24,7 +24,9 @@ import {
   FileTextOutlined,
   BulbOutlined,
   RobotOutlined,
+  CommentOutlined,
 } from '@ant-design/icons';
+import ErrorBookQaPanel from '@/components/ErrorBook/QaPanel';
 import {
   generateKnowledgeSummary,
   parseError,
@@ -56,6 +58,8 @@ interface ErrorItem {
   pointIdByName: Record<string, string>;
   status: 'open' | 'resolved';
   createdAt: number;
+  /** v1.26.0 讲解快照（用户显式保存的可见讲解）；null = 尚未保存过 */
+  snapshot: string | null;
 }
 
 const SUBJECT_TABS: { key: Subject; label: string }[] = [
@@ -125,6 +129,7 @@ const toItem = (r: ApiErrorRecord): ErrorItem => ({
   ),
   status: r.status === 'resolved' ? 'resolved' : 'open',
   createdAt: new Date(r.createdAt).getTime(),
+  snapshot: r.explanationSnapshot?.text ?? null,
 });
 
 /** 拉取某学科错题（替换原 localStorage readErrors） */
@@ -236,6 +241,7 @@ function ErrorBookInner({ messageApi }: ErrorBookProps) {
         pointIdByName: {},
         status: 'open',
         createdAt: Date.now(),
+        snapshot: null,
       };
       await saveError(subject, item);
       const next = [item, ...list];
@@ -363,6 +369,8 @@ function ErrorBookInner({ messageApi }: ErrorBookProps) {
   const [editing, setEditing] = useState<ErrorItem | null>(null);
   const [editForm] = Form.useForm<{ reason: ErrorReason; status: 'open' | 'resolved'; knowledgeNames: string[] }>();
   const [savingEdit, setSavingEdit] = useState(false);
+  // v1.26.0 带题问 AI：当前展开问答面板的记录 id（同时只开一个）
+  const [qaId, setQaId] = useState<string | null>(null);
 
   const openEdit = (item: ErrorItem) => {
     setEditing(item);
@@ -623,6 +631,13 @@ function ErrorBookInner({ messageApi }: ErrorBookProps) {
                     </Button>
                     <Button
                       size="small"
+                      icon={<CommentOutlined />}
+                      onClick={() => setQaId((v) => (v === item.id ? null : item.id))}
+                    >
+                      问 AI
+                    </Button>
+                    <Button
+                      size="small"
                       onClick={() => openEdit(item)}
                     >
                       编辑
@@ -686,6 +701,20 @@ function ErrorBookInner({ messageApi }: ErrorBookProps) {
                   )}
                   {parsed?.loading && !parsed.data && (
                     <Skeleton active paragraph={{ rows: 2 }} className="eb-skel" />
+                  )}
+
+                  {/* v1.26.0 带题问 AI（附录 C 1C）：展开面板；保存成功后刷新列表取最新快照 */}
+                  {qaId === item.id && (
+                    <ErrorBookQaPanel
+                      errorId={item.id}
+                      questionText={item.questionText}
+                      initialSnapshot={item.snapshot}
+                      onSnapshotSaved={async () => {
+                        const fresh = await loadErrors(subject);
+                        setList(fresh);
+                      }}
+                      onClose={() => setQaId(null)}
+                    />
                   )}
                 </article>
               );
