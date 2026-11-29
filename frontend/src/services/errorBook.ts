@@ -63,6 +63,12 @@ export interface ErrorRecord {
   intent?: ErrorIntent | null;
   /** D49 来源考试 */
   sourceExamId?: string | null;
+  /** v1.26.0 整理状态：raw / organized；老记录后端读时推导（不影响查看与复习） */
+  stage?: 'raw' | 'organized';
+  /** v1.26.0 可选原图附件 key（只读展示；原图删除不影响题面与复习，D55） */
+  mediaKey?: string | null;
+  /** v1.26.0 讲解快照：用户显式保存的可见讲解纯文本（重开仍可读） */
+  explanationSnapshot?: { text: string } | null;
 }
 
 export interface ErrorRecordCreate {

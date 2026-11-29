@@ -10,7 +10,7 @@
  */
 
 import type { ApiErrorBody, Pagination } from '@/types/api';
-import { EGRESS_CONFIRM_REQUIRED, requestEgressConfirm } from './egressConfirm';
+import { EGRESS_CONFIRM_REQUIRED, requestEgressConfirm, type EgressConfirmScene } from './egressConfirm';
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? '/api/v1';
 
@@ -88,8 +88,15 @@ async function throwIfNotOk(response: Response): Promise<void> {
  *
  * 只有 `apiPost` / `apiPostBinary` 用它：428 只可能由带图请求触发，
  * GET / PATCH / DELETE 不该被卷进来。
+ *
+ * `scene` 透传给弹窗做文案分叉（v1.26.0 题本问答）：photo=照片（既有文案，
+ * 默认）、error_book_text=文字题面。授权语义不变（同一开关、同一确认头）。
  */
-async function fetchWithEgressConfirm(url: string, init: RequestInit): Promise<Response> {
+async function fetchWithEgressConfirm(
+  url: string,
+  init: RequestInit,
+  scene: EgressConfirmScene = 'photo',
+): Promise<Response> {
   const first = await fetch(url, init);
   if (first.status !== 428) return first;
 
@@ -98,7 +105,7 @@ async function fetchWithEgressConfirm(url: string, init: RequestInit): Promise<R
     | null;
   if (body?.error?.code !== EGRESS_CONFIRM_REQUIRED) return first;
 
-  const ok = await requestEgressConfirm();
+  const ok = await requestEgressConfirm(scene);
   if (!ok) {
     throw new ApiError(428, EGRESS_CONFIRM_REQUIRED, '已取消');
   }
@@ -127,16 +134,22 @@ export async function apiPost<T>(
   path: string,
   body?: unknown,
   signal?: AbortSignal,
+  /** 428 弹窗场景（v1.26.0 题本问答加，默认 photo 保留既有文案）。纯可选参数，既有调用零改动。 */
+  egressScene?: EgressConfirmScene,
 ): Promise<T> {
   const headers: HeadersInit = { 'Content-Type': 'application/json', Accept: 'application/json' };
 
-  const response = await fetchWithEgressConfirm(buildUrl(path), {
-    method: 'POST',
-    headers,
-    body: body ? JSON.stringify(body) : undefined,
-    credentials: 'include',
-    signal,
-  });
+  const response = await fetchWithEgressConfirm(
+    buildUrl(path),
+    {
+      method: 'POST',
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+      credentials: 'include',
+      signal,
+    },
+    egressScene,
+  );
 
   await throwIfNotOk(response);
 

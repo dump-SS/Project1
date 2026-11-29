@@ -1,0 +1,131 @@
+/* 题本「带题问 AI」面板（v1.26.0）。样式跟随题本页 glass 卡片语言；
+   色值只引用 tokens.css 的语义 token（与 pages/ErrorBook/index.css 同一套），
+   不写死（visual-language §8.1）。 */
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: var(--card-pad, 14px);
+  border: 1px solid var(--glass-stroke-soft, var(--hairline));
+  border-radius: var(--r-card, 14px);
+  background: var(--glass-fill, var(--surface-card));
+}
+
+.head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.title {
+  font-weight: 600;
+  font-size: 15px;
+  color: var(--ink);
+}
+
+.hint {
+  font-size: 12px;
+  color: var(--ink-faint);
+}
+
+.close {
+  margin-left: auto;
+  border: none;
+  background: none;
+  font-size: 16px;
+  line-height: 1;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.question {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--color-bg-muted);
+  font-size: 13px;
+  color: var(--ink-soft);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.saved {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--primary-soft);
+}
+
+.savedLabel {
+  font-size: 12px;
+  color: var(--primary-deep, var(--primary));
+  margin-bottom: 4px;
+}
+
+.savedText {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.turns {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.userTurn p,
+.aiTurn p {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.userTurn p {
+  background: var(--primary-soft);
+  color: var(--ink);
+  margin-left: 32px;
+}
+
+.aiTurn p {
+  background: var(--glass-fill-solid, var(--surface-card));
+  border: 1px solid var(--glass-stroke-soft, var(--hairline));
+  color: var(--ink);
+  margin-right: 32px;
+}
+
+/* 危机转介：照实展示但视觉区分（不是普通讲解，不提供保存） */
+.crisisText {
+  border-color: var(--warning) !important;
+  background: var(--glass-fill) !important;
+}
+
+.saveBtn {
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+.typing,
+.empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-faint);
+}
+
+.notice {
+  margin: 0;
+  font-size: 12px;
+  color: var(--warning);
+}
+
+.composer {
+  display: flex;
+  gap: 8px;
+}

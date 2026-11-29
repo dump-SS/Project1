@@ -18,14 +18,26 @@
 export const EGRESS_CONFIRM_EVENT = 'epochx:egress-confirm'
 export const EGRESS_CONFIRM_REQUIRED = 'EGRESS_CONFIRM_REQUIRED'
 
+/**
+ * 428 弹窗的场景标记（v1.26.0 题本问答加入，2026-11-29 lead 派单）：
+ * - `photo`（默认）：带图入口——「这张照片要发给 AI 识别」（既有文案，保留）；
+ * - `error_book_text`：题本受限问答——文案明确「本次发送的是文字题面」。
+ * 场景只影响弹窗文案，授权语义完全一致（同一个 `knowledgeAiEgressEnabled` 开关、
+ * 同一个 `X-Egress-Confirm: 1` 一次性确认）。
+ */
+export type EgressConfirmScene = 'photo' | 'error_book_text'
+
 let resolver: ((ok: boolean) => void) | null = null
 
-/** 等用户在弹窗里做选择。同一时刻只允许一个（后端请求是串行触发的）。 */
-export function requestEgressConfirm(): Promise<boolean> {
+/** 等用户在弹窗里做选择。同一时刻只允许一个（后端请求是串行触发的）。
+ *  scene 由调用方声明（apiPost 的 egressScene 参数透传），决定弹窗文案。 */
+export function requestEgressConfirm(scene: EgressConfirmScene = 'photo'): Promise<boolean> {
   return new Promise((resolve) => {
     resolver = resolve
     if (typeof window !== 'undefined') {
-      window.dispatchEvent(new Event(EGRESS_CONFIRM_EVENT))
+      window.dispatchEvent(
+        new CustomEvent(EGRESS_CONFIRM_EVENT, { detail: { scene } }),
+      )
     }
   })
 }
