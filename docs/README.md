@@ -48,6 +48,7 @@
 | `docs-site-structure.md` | **公开文档站结构**（`/docs` 的 7 章 38 页骨架 / 页面模板 / status 三态规则 / 价格与计费措辞硬约束 / 致家长内容骨架） | 2026-09-29 新建。**团队内部文档不对外**——页面正文写在 `frontend/src/pages/Docs/content/`，与内部 `docs/` 严格分离 |
 | `refactor-c-handoff-to-x0.md` | **C → X0 变更单**：`self_report` 软字段可空化 + 记录来源字段（D20/D34/D49） | 2026-09-25 新增；**已实现并验证，待 X0 评审合入** |
 | `refactor-d-handoff-to-x0.md` | **D → X0 变更单** v2.0：搜题/讲解 paths 待登记、`pointIds` 改 `KnowledgeRef`、出域口径（新增 `user_error_content`）与难度覆写（方案 1 独立表）**已拍板** | 2026-09-29 新增、2026-09-30 按评审修订；题本/搜题/讲解均已实现并验证，剩契约登记类动作 |
+| `error-book-v2-draft.md` | **错题本 v2 需求草案**（RDD-ERRBOOK-002）：录入 / 组织 / 分组与章节视图 / 全屏复习 / 对话接入的目标态素材 | 2026-11-27 由远端 `feature/wrong-question-bank` 分支的 spec 降为「草案／待评审」后收编；按 2026-11-26/27 决策修订（IA 并回知识页、E0–E6 改号、`stage` 闸门去掉、拍照录入改多模态、收藏转题本否决）。**非行动依据**，逐条拍板前不得派工；已拍板项见文末附录 C |
 
 ## 三、已归档（`archive/` · 历史留痕，勿据此安排工作）
 
