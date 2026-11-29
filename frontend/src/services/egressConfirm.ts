@@ -122,10 +122,14 @@ export function requestEgressConfirm(
  * 结算**指定 id** 的请求：id 必须等于当前队首，否则忽略（无害化）。
  * 这是组件层的正确结算入口——遮罩/按钮回调都应带上自己收到的 id，
  * 让「旧回调不能结算新请求」由模块强制，而不是靠组件自觉。
+ *
+ * 返回**是否真的结算了**：组件要据此决定后续 UI 动作（如关弹窗）——
+ * 过期回调必须对弹窗零副作用（lead rework 2026-11-29 三轮收口：旧回调
+ * 不能把下一张弹窗藏掉）。
  */
-export function resolveEgressConfirmFor(id: number, ok: boolean): void {
+export function resolveEgressConfirmFor(id: number, ok: boolean): boolean {
   const head = queue[0]
-  if (!head || head.id !== id) return // 身份不匹配：过期回调，忽略
+  if (!head || head.id !== id) return false // 身份不匹配：过期回调，忽略
   detachSignal(head)
   queue.shift()
   head.resolve(ok)
@@ -134,6 +138,7 @@ export function resolveEgressConfirmFor(id: number, ok: boolean): void {
   } else {
     announceClose()
   }
+  return true
 }
 
 /** 兼容入口：不带身份的旧调用（只作用于当前队首）。组件层优先用

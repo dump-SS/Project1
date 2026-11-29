@@ -98,12 +98,29 @@ describe('EgressConfirmDialog 竞态收口', () => {
     });
     expect(textSettled).toBe(false);
 
-    // 用户真正确认 text（Dialog 的 onContinue 此时若被点击会用 textId 正常结算）
-    resolveEgressConfirmFor(textId!, true);
+    // 🔴 核心断言 2（lead 三轮收口）：**第二张弹窗仍然可见**——过期回调的
+    // setOpen(false) 必须被模块「未结算」结果挡住，不能把下一张藏掉
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(screen.getByText('这道题的题面要发给 AI')).toBeTruthy();
+
+    // 🔴 核心断言 3：第二张的按钮**可点**（旧回调已把自己的 savingId 清成中性态，
+    // 不会被旧请求的「保存中…」污染）——**真实点击**让它完成，不直接调结算 API
+    const continueBtn = screen.getByRole('button', { name: '继续' }) as HTMLButtonElement;
+    expect(continueBtn.disabled).toBe(false);
+    fireEvent.click(continueBtn);
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     await probe;
     const textResult = await p2;
     expect(textResult).toEqual({ req: 'text', v: true });
     expect(_pendingCountForTest()).toBe(0);
+    // 结算成功后才关弹窗
+    expect(screen.queryByRole('dialog')).toBeNull();
+    // settings 只被旧回调调用过一次（第二张没勾「以后」，不重复保存）
+    expect(updateSettings).toHaveBeenCalledTimes(1);
   });
 
   it('弹窗打开时焦点落在主按钮（aria-modal 焦点接管）', async () => {

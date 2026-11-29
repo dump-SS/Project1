@@ -49,11 +49,15 @@ export default function EgressConfirmDialog() {
   const [open, setOpen] = useState(false)
   const [scene, setScene] = useState<EgressConfirmScene>('photo')
   const [remember, setRemember] = useState(false)
-  const [saving, setSaving] = useState(false)
+  /** 保存中的请求身份：与队列 id 绑定，过期回调只清自己的（lead rework 三轮收口）。
+   *  用 id 而非布尔——遮罩取消推进队列后，第二张弹窗不能被旧请求的 saving 态
+   *  污染成「保存中…」而无法操作。 */
+  const [savingId, setSavingId] = useState<number | null>(null)
   const [toast, setToast] = useState('')
   /** 当前展示的请求身份（队列 id）。ref 而非 state：结算回调要拿最新值且不重渲染。 */
   const currentIdRef = useRef<number | null>(null)
   const primaryRef = useRef<HTMLButtonElement>(null)
+  const saving = savingId !== null
 
   useEffect(() => {
     const onAsk = (e: Event) => {
@@ -82,12 +86,16 @@ export default function EgressConfirmDialog() {
     }
   }, [open])
 
-  /** 按**捕获的请求身份**结算——id 不再是队首时模块会忽略，旧回调无害化。 */
+  /** 按**捕获的请求身份**结算。结算后的开/关**完全由模块广播驱动**：
+   *  - 结算后队列还有等待者 → 模块 announceHead（onAsk 保持开着并切文案）；
+   *  - 队列空 → 模块 announceClose（onClose 收起）；
+   *  - 过期回调（id 不是队首）→ 模块返回 false、不广播 → **零副作用**，
+   *    弹窗保留给当前请求（lead rework 三轮收口）。
+   *  这里刻意**不 setOpen(false)**：结算的可能不是当前展示那张——即使 id
+   *  校验通过，盲目关窗也会和紧随的 announceHead 竞态，把下一张藏掉。 */
   const finishFor = (id: number | null, ok: boolean) => {
-    setOpen(false)
-    if (id !== null) {
-      resolveEgressConfirmFor(id, ok)
-    }
+    if (id === null) return
+    resolveEgressConfirmFor(id, ok)
   }
 
   const onContinue = async () => {
@@ -95,8 +103,8 @@ export default function EgressConfirmDialog() {
     // 结算掉并推进队列——保存完成后的这个 finish(true) 若还用「最新 id」就会
     // 误确认下一个请求；用捕获值则模块按 id 核对，不是队首直接忽略。
     const myId = currentIdRef.current
+    setSavingId(myId)
     if (remember) {
-      setSaving(true)
       try {
         await updateSettings({ knowledgeAiEgressEnabled: true })
       } catch {
@@ -104,7 +112,9 @@ export default function EgressConfirmDialog() {
         // 但必须让用户知道「下次还会问」，不能静默——这正是 A1 的要求。
         setToast('设置没保存，下次还会问你')
       } finally {
-        setSaving(false)
+        // 只清**自己的** savingId：若本请求已被遮罩取消、弹窗已切到下一张，
+        // 这里恢复的是中性态（下一张的按钮可点），而不是把下一张标成保存中
+        setSavingId((cur) => (cur === myId ? null : cur))
       }
     }
     finishFor(myId, true)
