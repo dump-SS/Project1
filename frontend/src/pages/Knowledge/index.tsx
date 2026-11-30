@@ -55,6 +55,7 @@ import {
   type ErrorIntent,
   type ErrorRecord,
 } from '@/services/errorBook';
+import { fetchErrorReviewBatch } from '@/services/errorReview';
 import './index.css';
 
 /** 掌握度 <40% 判为薄弱域；null（样本不足）不得判为薄弱——数据不足 ≠ 差 */
@@ -92,6 +93,7 @@ export default function Knowledge() {
 
   const [graphOpen, setGraphOpen] = useState(false);
   const [photoOpen, setPhotoOpen] = useState(false);
+  const [reviewDue, setReviewDue] = useState<number | null>(null);
   const [qaErrorId, setQaErrorId] = useState<string | null>(null);
 
   /* ---------------- 搜题（D24 三态）+ 讲解（D52 两态） ---------------- */
@@ -216,6 +218,28 @@ export default function Knowledge() {
   useEffect(() => {
     reloadBook();
   }, [reloadBook]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setReviewDue(null);
+    fetchErrorReviewBatch(
+      { mode: 'today', subject: subjectCode === 'ALL' ? undefined : subjectCode },
+      controller.signal,
+    )
+      .then((batch) => {
+        if (!controller.signal.aborted) setReviewDue(batch.dueCount);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setReviewDue(null);
+      });
+    return () => controller.abort();
+  }, [subjectCode]);
+
+  const openReview = (mode: 'today' | 'extra') => {
+    const params = new URLSearchParams({ mode });
+    if (subjectCode !== 'ALL') params.set('subject', subjectCode);
+    navigate(`/knowledge/review?${params.toString()}`);
+  };
 
   /* ---------------- 出域开关（如实展示，别让开关形同虚设） ---------------- */
   useEffect(() => {
@@ -596,15 +620,31 @@ export default function Knowledge() {
 
         {/* ④ 题本（错题本升格）：错因 × 意图两正交维度 */}
         <section className="kb-section glass">
-          <header className="kb-section-header">
+          <header className="kb-section-header kb-book-header">
             <h2 className="kb-section-title">题本</h2>
-            <button
-              type="button"
-              className="kb-btn-ghost"
-              onClick={() => setPhotoOpen(true)}
-            >
-              拍照录入题本
-            </button>
+            <div className="kb-book-tools">
+              {reviewDue === 0 ? (
+                <button type="button" className="kb-btn-primary" onClick={() => openReview('extra')}>
+                  加练一组
+                </button>
+              ) : (
+                <button type="button" className="kb-btn-primary" onClick={() => openReview('today')}>
+                  复习今天{reviewDue !== null ? ` ${reviewDue} 道` : ''}
+                </button>
+              )}
+              {reviewDue !== 0 && (
+                <button type="button" className="kb-btn-ghost" onClick={() => openReview('extra')}>
+                  加练
+                </button>
+              )}
+              <button
+                type="button"
+                className="kb-btn-ghost"
+                onClick={() => setPhotoOpen(true)}
+              >
+                拍照录入题本
+              </button>
+            </div>
             <span className="kb-detail-faint">
               只有意图、无错因的是 star 题——照样复习，但不计入掌握度
             </span>

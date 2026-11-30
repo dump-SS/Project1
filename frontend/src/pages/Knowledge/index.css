@@ -190,6 +190,23 @@
   margin: 0;
 }
 
+.kb-book-header {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.kb-book-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.kb-book-header .kb-detail-faint {
+  flex-basis: 100%;
+}
+
 /* 学科切换 / 筛选 chips */
 .kb-chips {
   display: flex;
