@@ -14,7 +14,6 @@ import {
   type ErrorReviewMode,
 } from '@/services/errorReview';
 import { subjectLabels } from '@/styles/theme';
-import shellStyles from '../StudyTimer/index.module.css';
 import styles from './index.module.css';
 
 type PagePhase = 'loading' | 'load_error' | 'empty_today' | 'empty_extra' | 'review' | 'complete';
@@ -152,8 +151,7 @@ export default function ErrorReviewPage() {
   const modeLabel = mode === 'today' ? '今日到期' : '主动加练';
 
   return (
-    <div className={shellStyles.app}>
-      <div className={shellStyles.bgSky} aria-hidden="true" />
+    <div className={styles.page}>
       <header className={styles.topbar}>
         <button type="button" className={styles.back} onClick={returnToBook}>
           返回题本
