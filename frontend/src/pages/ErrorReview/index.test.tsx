@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { ApiError } from '@/services/http';
 import type { ErrorRecord } from '@/services/errorBook';
 import ErrorReviewPage from './index';
@@ -38,12 +38,30 @@ function batch(items: Array<{ record: ErrorRecord; dueDate?: string }>, dueCount
   };
 }
 
-function renderPage(entry = '/knowledge/review?mode=today&subject=SX') {
+function KnowledgeProbe() {
+  const location = useLocation();
+  return <div>知识题本页{location.search}</div>;
+}
+
+function BatchSwitcher() {
+  const navigate = useNavigate();
+  return (
+    <button
+      type="button"
+      onClick={() => navigate('/knowledge/review?mode=extra&subject=SX')}
+    >
+      换批
+    </button>
+  );
+}
+
+function renderPage(entry = '/knowledge/review?mode=today&subject=SX', withSwitcher = false) {
   return render(
     <MemoryRouter initialEntries={[entry]}>
+      {withSwitcher && <BatchSwitcher />}
       <Routes>
         <Route path="/knowledge/review" element={<ErrorReviewPage />} />
-        <Route path="/knowledge" element={<div>知识题本页</div>} />
+        <Route path="/knowledge" element={<KnowledgeProbe />} />
       </Routes>
     </MemoryRouter>,
   );
@@ -159,6 +177,7 @@ describe('ErrorReviewPage', () => {
 
     renderPage();
     expect(await screen.findByText('今天没有到期题')).toBeTruthy();
+    expect(screen.getByText(/评分同样会记录并更新后续复习排期/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '加练一组' }));
 
     expect(await screen.findByText('暂时没有可加练的题')).toBeTruthy();
@@ -166,5 +185,56 @@ describe('ErrorReviewPage', () => {
       { mode: 'extra', subject: 'SX' },
       expect.any(AbortSignal),
     );
+  });
+
+  it('返回题本时保留原学科范围', async () => {
+    vi.mocked(fetchErrorReviewBatch).mockResolvedValue(batch([{ record: record('e1', '数学题面') }]));
+
+    renderPage();
+    await screen.findByText('数学题面');
+    fireEvent.click(screen.getByRole('button', { name: '返回题本' }));
+    expect(await screen.findByText('知识题本页?subject=SX')).toBeTruthy();
+  });
+
+  it('结束页回读真实剩余到期数，不用初始总数减本轮', async () => {
+    vi.mocked(fetchErrorReviewBatch)
+      .mockResolvedValueOnce(batch([{ record: record('e1', '本轮唯一题') }], 3))
+      .mockResolvedValueOnce(batch([], 1));
+
+    renderPage();
+    await screen.findByText('本轮唯一题');
+    fireEvent.click(screen.getByRole('button', { name: '翻面看答案' }));
+    fireEvent.click(screen.getByRole('button', { name: '记住了' }));
+
+    expect(await screen.findByText('这一轮结束')).toBeTruthy();
+    expect(await screen.findByText('当前还剩 1 道到期。')).toBeTruthy();
+    expect(fetchErrorReviewBatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('换批时清空卡片状态，旧批次成功回调不得推进新批次', async () => {
+    let resolveSubmit: (value: { correct: boolean; nextReviewAt: string; intervalDays: number }) => void = () => {};
+    const pending = new Promise<{ correct: boolean; nextReviewAt: string; intervalDays: number }>((resolve) => {
+      resolveSubmit = resolve;
+    });
+    vi.mocked(fetchErrorReviewBatch)
+      .mockResolvedValueOnce(batch([{ record: record('e1', '第一批题面') }], 1))
+      .mockResolvedValueOnce(batch([{ record: record('e2', '第二批题面') }], 1));
+    vi.mocked(submitErrorReview).mockReturnValue(pending);
+
+    renderPage(undefined, true);
+    await screen.findByText('第一批题面');
+    fireEvent.click(screen.getByRole('button', { name: '翻面看答案' }));
+    fireEvent.click(screen.getByRole('button', { name: '记住了' }));
+    await waitFor(() => expect(submitErrorReview).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole('button', { name: '换批' }));
+    expect(await screen.findByText('第二批题面')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '翻面看答案' })).toBeTruthy();
+    expect(screen.queryByText('正在提交这次评分…')).toBeNull();
+
+    resolveSubmit({ correct: true, nextReviewAt: '2026-12-01', intervalDays: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText('这一轮结束')).toBeNull();
+    expect(screen.getByText('第二批题面')).toBeTruthy();
   });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import ErrorPhotoPreview from '@/components/ErrorPhotoPreview';
 import { ApiError } from '@/services/http';
@@ -62,6 +62,9 @@ export default function ErrorReviewPage() {
   const [dueCount, setDueCount] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
+  const [remainingDue, setRemainingDue] = useState<number | null>(null);
+  const [remainingDueFailed, setRemainingDueFailed] = useState(false);
+  const batchVersionRef = useRef(0);
 
   const [index, setIndex] = useState(0);
   const [cardPhase, setCardPhase] = useState<CardPhase>('front');
@@ -71,15 +74,22 @@ export default function ErrorReviewPage() {
 
   useEffect(() => {
     const controller = new AbortController();
+    const version = batchVersionRef.current + 1;
+    batchVersionRef.current = version;
     setPhase('loading');
     setLoadError(null);
     setItems([]);
     setIndex(0);
     setSummary(EMPTY_SUMMARY);
+    setCardPhase('front');
+    setAttempt(null);
+    setSubmitError(null);
+    setRemainingDue(null);
+    setRemainingDueFailed(false);
 
     fetchErrorReviewBatch({ mode, subject }, controller.signal)
       .then((batch) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || version !== batchVersionRef.current) return;
         setDueCount(batch.dueCount);
         setItems(batch.items);
         if (batch.items.length > 0) {
@@ -89,13 +99,32 @@ export default function ErrorReviewPage() {
         }
       })
       .catch((err) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || version !== batchVersionRef.current) return;
         setLoadError(errorText(err));
         setPhase('load_error');
       });
 
     return () => controller.abort();
   }, [mode, subject, reloadToken]);
+
+  useEffect(() => {
+    if (phase !== 'complete') {
+      setRemainingDue(null);
+      setRemainingDueFailed(false);
+      return;
+    }
+    const controller = new AbortController();
+    setRemainingDue(null);
+    setRemainingDueFailed(false);
+    fetchErrorReviewBatch({ mode, subject }, controller.signal)
+      .then((batch) => {
+        if (!controller.signal.aborted) setRemainingDue(batch.dueCount);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setRemainingDueFailed(true);
+      });
+    return () => controller.abort();
+  }, [phase, mode, subject]);
 
   useEffect(() => {
     setCardPhase('front');
@@ -106,7 +135,12 @@ export default function ErrorReviewPage() {
   const current = items[index];
   const completedCount = summary.remembered + summary.forgot;
 
-  const returnToBook = () => navigate('/knowledge', { replace: true });
+  const returnToBook = () => {
+    const params = new URLSearchParams();
+    if (subject) params.set('subject', subject);
+    const query = params.toString();
+    navigate(`/knowledge${query ? `?${query}` : ''}`, { replace: true });
+  };
 
   const startExtra = () => {
     const params = new URLSearchParams({ mode: 'extra' });
@@ -124,6 +158,7 @@ export default function ErrorReviewPage() {
 
   const submitGrade = async (recallCorrect: boolean, existing?: Attempt) => {
     if (!current || cardPhase === 'submitting') return;
+    const version = batchVersionRef.current;
     const nextAttempt = existing ?? { id: createReviewAttemptId(), recallCorrect };
     setAttempt(nextAttempt);
     setSubmitError(null);
@@ -133,11 +168,13 @@ export default function ErrorReviewPage() {
         recallCorrect: nextAttempt.recallCorrect,
         reviewAttemptId: nextAttempt.id,
       });
+      if (version !== batchVersionRef.current) return;
       setSummary((prev) => nextAttempt.recallCorrect
         ? { ...prev, remembered: prev.remembered + 1 }
         : { ...prev, forgot: prev.forgot + 1 });
       advance();
     } catch (err) {
+      if (version !== batchVersionRef.current) return;
       if (err instanceof ApiError && err.status === 404) {
         setCardPhase('deleted');
         return;
@@ -163,7 +200,11 @@ export default function ErrorReviewPage() {
         {phase === 'review' && items.length > 0 ? (
           <span className={styles.counter}>{index + 1} / {items.length}</span>
         ) : (
-          <span className={styles.counter}>{dueCount > 0 ? `到期 ${dueCount}` : ''}</span>
+          <span className={styles.counter}>
+            {phase === 'complete'
+              ? (remainingDue !== null ? `剩余到期 ${remainingDue}` : '')
+              : (dueCount > 0 ? `到期 ${dueCount}` : '')}
+          </span>
         )}
       </header>
 
@@ -200,8 +241,7 @@ export default function ErrorReviewPage() {
           <section className={styles.stateCard}>
             <p className={styles.stateTitle}>今天没有到期题</p>
             <p className={styles.stateText}>
-              {dueCount === 0 ? '这个范围内今天没有到期题目。' : '这一轮没有可复习的题。'}
-              可以主动加练一组，加练不计入今日到期。
+              这个范围内今天没有到期题目。也可以主动加练一组，评分同样会记录并更新后续复习排期。
             </p>
             <div className={styles.actions}>
               <button type="button" className={styles.primary} onClick={startExtra}>
@@ -248,6 +288,13 @@ export default function ErrorReviewPage() {
                 还有 {items.length - completedCount} 道未评分或已删除，不计入本轮完成。
               </p>
             )}
+            <p className={styles.stateText}>
+              {remainingDue !== null
+                ? `当前还剩 ${remainingDue} 道到期。`
+                : remainingDueFailed
+                  ? '剩余到期数暂时无法读取，返回题本后会重新计算。'
+                  : '正在读取剩余到期数…'}
+            </p>
             <div className={styles.actions}>
               <button type="button" className={styles.primary} onClick={returnToBook}>
                 返回题本

@@ -15,7 +15,7 @@
  * 页面必须如实说清楚，否则开关形同虚设。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Modal, theme as antdTheme } from 'antd';
 import ReactMarkdown from 'react-markdown';
 import ErrorBookQaPanel from '@/components/ErrorBook/QaPanel';
@@ -72,10 +72,14 @@ interface OverviewRow {
 
 export default function Knowledge() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { token } = antdTheme.useToken();
 
   const [subjects, setSubjects] = useState<KnowledgeSubject[]>([]);
-  const [subjectCode, setSubjectCode] = useState<string>('ALL');
+  const [subjectCode, setSubjectCode] = useState<string>(() => {
+    const fromUrl = searchParams.get('subject');
+    return fromUrl && fromUrl !== 'ALL' ? fromUrl : 'ALL';
+  });
   const [overview, setOverview] = useState<OverviewRow[]>([]);
   const [overviewLoading, setOverviewLoading] = useState(true);
 
@@ -94,6 +98,7 @@ export default function Knowledge() {
   const [graphOpen, setGraphOpen] = useState(false);
   const [photoOpen, setPhotoOpen] = useState(false);
   const [reviewDue, setReviewDue] = useState<number | null>(null);
+  const [reviewDueToken, setReviewDueToken] = useState(0);
   const [qaErrorId, setQaErrorId] = useState<string | null>(null);
 
   /* ---------------- 搜题（D24 三态）+ 讲解（D52 两态） ---------------- */
@@ -233,7 +238,9 @@ export default function Knowledge() {
         if (!controller.signal.aborted) setReviewDue(null);
       });
     return () => controller.abort();
-  }, [subjectCode]);
+  }, [subjectCode, reviewDueToken]);
+
+  const refreshReviewDue = () => setReviewDueToken((value) => value + 1);
 
   const openReview = (mode: 'today' | 'extra') => {
     const params = new URLSearchParams({ mode });
@@ -769,6 +776,7 @@ export default function Knowledge() {
                           void reviewErrorRecord(item.errorId, true).then(() => {
                             setReviewingId(null);
                             reloadBook();
+                            refreshReviewDue();
                           })
                         }
                       >
@@ -781,6 +789,7 @@ export default function Knowledge() {
                           void reviewErrorRecord(item.errorId, false).then(() => {
                             setReviewingId(null);
                             reloadBook();
+                            refreshReviewDue();
                           })
                         }
                       >
@@ -975,6 +984,7 @@ export default function Knowledge() {
           } else {
             setBook((prev) => [record, ...prev.filter((item) => item.errorId !== record.errorId)])
           }
+          refreshReviewDue()
         }}
       />
     </>
