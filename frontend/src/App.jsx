@@ -22,6 +22,7 @@ import RecommendationsPage from './pages/Recommendations/index.tsx'
 import ProfileSetupPage from './pages/ProfileSetup/index.tsx'
 import GuardianAuthPage from './pages/GuardianAuth/index.tsx'
 import KnowledgePage from './pages/Knowledge/index.tsx'
+import ErrorReviewPage from './pages/ErrorReview/index.tsx'
 import ErrorBookPage from './pages/ErrorBook/index.tsx'
 import CollectionPage from './pages/Collection/index.tsx'
 import ChatPage from './pages/Chat/index.tsx'
@@ -76,6 +77,9 @@ export default function App() {
           <Route path="/login" element={<LoginPage />} />
           <Route path="/register" element={<RegisterPage />} />
           <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+          <Route element={<RequireAuth />}>
+            <Route path="/knowledge/review" element={<ErrorReviewPage />} />
+          </Route>
 
           {/* 业务路由分两层（D1/D43 游客态只**叠加**守卫，不重写 401 机制）：
               · 外层 RequireAuth allowGuest：登录用户与游客都可进；
