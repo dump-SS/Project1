@@ -1,8 +1,8 @@
 openapi: 3.0.3
 info:
   title: 学习状态智能助手 API（板块一 + 板块二 MVP）
-  version: 1.26.0
-  x-version-note: 'v1.26.0（题本契约先行）：受限问答的题本引用、可选整理状态、照片题面抽取与题本快照。只定义目标契约，不代表实现已上线。'
+  version: 1.27.0
+  x-version-note: 'v1.27.0（题本复习契约先行）：到期队列、主动加练与可安全重试的单题评分。只定义目标契约，不代表实现已上线。'
   description: "中学学情导学与状态评估 API。\n\n来源：`docs/api-design-unified.md`（唯一生效版本），对应 `PRD-学习状态智能助手.md`。\n\
     本文件严格按该设计文档生成，未引入文档之外的字段。\n\n主流程：创建目标 ① → 生成计划 ② → 提交学习记录 ③ → 计算状态 ④ → 返回建议 ⑤（外加周期复盘与反馈回路）。\n\
     \n约定要点：\n- 所有资源以当前 token 用户为作用域，不设 userId 路径参数，不存在跨用户读取接口。\n- 写接口可选携带 `Idempotency-Key`\
@@ -3243,6 +3243,44 @@ paths:
           $ref: '#/components/responses/GuardianAuthorizationExpired'
         '500':
           $ref: '#/components/responses/InternalServerError'
+  /error-book/review-batch:
+    get:
+      tags: [错题本]
+      operationId: getErrorReviewBatch
+      summary: 获取今日到期或主动加练队列
+      description: >-
+        只读，不创建会话或写入复习记录。只取本人未删除、状态为 open 的题，可按学科限定；
+        不按整理状态、错因或意图过滤。统一按北京时间自然日：未复习题录入次日首次到期；
+        已复习题使用最新有效复习日志的北京时间日期加 intervalDays；相同日志时间按日志 ID 破平。
+        today 仅含到期日不晚于今日的题，先到期者优先，同日按创建时间再按题 ID 升序；
+        extra 可含未来到期或当天新录的题，先到期题，再未复习题，最后其他题，各组沿用相同稳定排序。
+        尚未实现的难度分级、重要度及章节排序不参与本批。每轮最多 12 道且同题只出现一次。
+        进入复习时固定这一轮题序；只有提交成功后才计入本轮结果。结束或退出返回题本后重新读取待复习数。
+      parameters:
+      - name: mode
+        in: query
+        required: true
+        schema:
+          type: string
+          enum: [today, extra]
+      - name: subject
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/Subject'
+      responses:
+        '200':
+          description: 本轮题目与同范围到期总数，空队列也是正常结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorReviewBatch'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
   /error-book/{errorId}:
     get:
       tags:
@@ -3368,8 +3406,12 @@ paths:
       - 错题本
       operationId: reviewErrorRecord
       summary: 提交复习结果（艾宾浩斯间隔复习）
-      description: recallCorrect 驱动下一次复习间隔（1/2/4/7/15 天），写入 kb_review_logs 并触发 mastery
-        重算。
+      description: >-
+        首次评分的间隔为 1 天；之后答对升级一档（1/2/4/7/15 天，15 天封顶），答错回到 1 天。
+        nextReviewAt 与队列均按北京时间自然日。写入单题 review log，仅有错因的题触发 mastery 重算；
+        不创建计时会话或学习记录。reviewAttemptId 可选以兼容既有客户端，新全屏流程必传；
+        同一用户、同一题、同一 ID 与评分重试返回原结果，不再写日志或重算。并发重试同样只落一条；
+        同一用户复用 ID 但题目或评分不同返回 409。记录与派生更新应整体成功或失败；题本归属优先校验。
       parameters:
       - name: errorId
         in: path
@@ -3396,6 +3438,12 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: 同一用户重复使用评分 ID 但题目或评分不一致（REVIEW_ATTEMPT_CONFLICT）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           $ref: '#/components/responses/InternalServerError'
   /mastery/points/{pointId}:
@@ -7418,6 +7466,33 @@ components:
           type: boolean
         errorId:
           type: string
+    ErrorReviewBatch:
+      type: object
+      required: [items, dueCount, asOfDate]
+      properties:
+        items:
+          type: array
+          maxItems: 12
+          items:
+            $ref: '#/components/schemas/ErrorReviewItem'
+        dueCount:
+          type: integer
+          minimum: 0
+          description: 同学科范围的到期总数，不受 mode 或本轮上限影响；不是 items 长度。
+        asOfDate:
+          type: string
+          format: date
+          description: 本批计算基准的北京时间日期。
+    ErrorReviewItem:
+      type: object
+      required: [record, dueDate]
+      properties:
+        record:
+          $ref: '#/components/schemas/ErrorRecord'
+        dueDate:
+          type: string
+          format: date
+          description: 该题当前到期日（北京时间）。
     ReviewSubmit:
       type: object
       required:
@@ -7426,6 +7501,12 @@ components:
         recallCorrect:
           type: boolean
           description: 这次复习是否回忆正确
+        reviewAttemptId:
+          type: string
+          minLength: 36
+          maxLength: 36
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+          description: 小写 UUID v4；每道题的一次评分生成一次，同一次评分重试保持不变。
     ReviewResult:
       type: object
       required:
