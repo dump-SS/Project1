@@ -15,11 +15,13 @@
 """
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import r2_storage
@@ -41,6 +43,8 @@ from schemas.error_book import (
     ErrorRecordCreate,
     ErrorRecordDeleted,
     ErrorRecordUpdate,
+    ErrorReviewBatch,
+    ErrorReviewItem,
     LinkedPoint,
     ReviewResult,
     ReviewSubmit,
@@ -57,6 +61,94 @@ MAX_RAW_LEN = 4000  # PRD 12.3.2：raw_text ≤4000 字
 
 # 艾宾浩斯间隔（回忆正确依次进入下一档；错误回到 1 天）
 REVIEW_INTERVALS = [1, 2, 4, 7, 15]
+
+#: 北京时间固定偏移（契约 v1.27.0：到期/回包均按北京时间自然日）
+BEIJING_OFFSET = timedelta(hours=8)
+
+#: 每轮最多题数（契约 v1.27.0 ErrorReviewBatch.items.maxItems）
+REVIEW_BATCH_LIMIT = 12
+
+#: 评分幂等冲突错误码（契约 v1.27.0 review 409）
+REVIEW_ATTEMPT_CONFLICT = "REVIEW_ATTEMPT_CONFLICT"
+
+
+def _utcnow() -> datetime:
+    """当前 UTC naive 时间。独立函数是为了让测试能冻结时钟（跨午夜用例）。"""
+    return datetime.utcnow()
+
+
+def _beijing_date(utc_dt: datetime) -> "date":
+    """UTC naive 时间 → 北京时间日期（契约：到期/回包均按北京时间自然日）。"""
+    return (utc_dt + BEIJING_OFFSET).date()
+
+
+def _next_interval(last: "ReviewLogORM | None", recall_correct: bool) -> int:
+    """契约 v1.27.0 的间隔规则：首次评分一律 1 天；之后答对升级一档、答错回 1 天。
+
+    ⚠️ 与 v1.26.0 及更早实现的行为差异：旧实现首次答对会直接进到 2 天档
+    （`cur = last or 1` 再升一档）；契约明确「首次评分的间隔为 1 天」。
+    老客户端不传 reviewAttemptId 也走这里的同一套规则（legacy 评分兼容）。
+    """
+    if last is None:
+        return REVIEW_INTERVALS[0]
+    if not recall_correct:
+        return REVIEW_INTERVALS[0]
+    cur = last.interval_days
+    idx = REVIEW_INTERVALS.index(cur) if cur in REVIEW_INTERVALS else 0
+    return REVIEW_INTERVALS[min(idx + 1, len(REVIEW_INTERVALS) - 1)]
+
+
+def _attempt_log_id(user_id: str, attempt_id: str) -> str:
+    """reviewAttemptId → 确定性 review log 主键（契约 v1.27.0，不改表方案）。
+
+    不新增列、把幂等键承载在**现有 kb_review_logs 主键**上：
+    - **用户范围**：user_id 参与哈希输入——不同用户即便用同一 UUID 也落到不同主键，
+      不存在跨用户混叠；同用户复用同一 ID 才可能命中既有行；
+    - **确定性**：同一 (user_id, attempt_id) 永远映射同一主键——重试/并发都落到
+      同一行，靠主键唯一性而非进程内缓存来保证「只写一条」；
+    - **碰撞可控**：sha256 取前 32 hex（128 bit）。生日界下 n 条记录碰撞概率约
+      n²/2^129；pilot 单目数量级约 1e4 条 → 概率 < 1e-30。即便真碰撞，唯一性
+      约束会让写入失败并走「冲突重读」路径，不会静默覆盖别人的记录。
+
+    ``rva_`` 前缀标记「attempt 派生 id」（legacy 随机 id 保持 ``rvl_``，同表共存）。
+    """
+    digest = hashlib.sha256(f"{user_id}:{attempt_id}".encode("utf-8")).hexdigest()[:32]
+    return f"rva_{digest}"
+
+
+def _replay_or_conflict(
+    existing: ReviewLogORM,
+    error_id: str,
+    payload: ReviewSubmit,
+    user_id: str,
+) -> ReviewResult:
+    """同 attemptId 命中既有日志：一致则**重放原结果**，不一致则 409。
+
+    重放结果必须与首次提交完全一致（契约「按提交时刻稳定回包」）：
+    nextReviewAt 用既有日志的 reviewed_at（首次提交时刻）按北京时间自然日 +
+    interval_days 重算——不用「现在」，否则隔天重试会得到不同的日期。
+    """
+    if (
+        existing.error_id == error_id
+        and existing.user_id == user_id
+        and existing.recall_correct == payload.recall_correct
+    ):
+        next_at = (
+            _beijing_date(existing.reviewed_at) + timedelta(days=existing.interval_days)
+        ).isoformat()
+        return ReviewResult(
+            correct=existing.recall_correct,
+            nextReviewAt=next_at,
+            intervalDays=existing.interval_days,
+        )
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": REVIEW_ATTEMPT_CONFLICT,
+            "message": "同一评分 ID 已用于不同的题目或评分结果",
+            "field": "reviewAttemptId",
+        },
+    )
 
 
 def _gen(prefix: str) -> str:
@@ -401,6 +493,112 @@ def _async_embed_error(error_id: str) -> None:
         db.close()
 
 
+@router.get(
+    "/review-batch",
+    response_model=ErrorReviewBatch,
+    summary="获取今日到期或主动加练队列（契约 v1.27.0）",
+)
+def get_review_batch(
+    mode: str = Query(..., description="today=今日到期；extra=主动加练"),
+    subject: str | None = None,
+    db: Session = Depends(get_db),
+    _user: User = Depends(current_user),
+) -> ErrorReviewBatch:
+    """只读批次：不创建会话、不写复习记录。
+
+    ⚠️ 本路由**必须在** ``/{error_id}`` 之前注册：否则 ``review-batch`` 会被
+    当成 error_id 吃掉（FastAPI 按注册顺序匹配固定段优先）。
+
+    规则（契约 v1.27.0 description 逐条）：
+    - 只取本人未删除、status=open 的题；**不按整理状态（stage）、错因或意图过滤**
+      ——raw 题照常进队列（整理状态不限制复习）；
+    - 到期日按**北京时间自然日**：未复习题 = 录入次日；已复习题 = 最新有效
+      复习日志的北京日期 + intervalDays；相同日志时间按日志 ID 降序破平（确定性）；
+    - today：仅到期日 ≤ 今日；先到期者优先，同日按创建时间再按题 ID 升序；
+    - extra：先到期题 → 未复习题 → 其他题，各组沿用相同稳定排序；
+    - 每轮最多 12 道且同题只出现一次；dueCount 是**同学科范围**到期总数，
+      不受 mode 与上限影响。
+    """
+    if mode not in ("today", "extra"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "VALIDATION_FAILED",
+                "message": "mode 仅支持 today / extra",
+                "field": "mode",
+            },
+        )
+
+    today = _beijing_date(_utcnow())
+
+    q = select(ErrorRecordORM).where(
+        ErrorRecordORM.user_id == _user.user_id,
+        ErrorRecordORM.deleted_at.is_(None),
+        ErrorRecordORM.status == "open",
+    )
+    if subject:
+        q = q.where(ErrorRecordORM.subject == subject)
+    rows = db.execute(q).scalars().all()
+
+    # 每题最新有效复习日志：reviewed_at 降序，相同时间按日志 ID 降序破平
+    latest_log: dict[str, ReviewLogORM] = {}
+    if rows:
+        ids = [r.id for r in rows]
+        logs = db.execute(
+            select(ReviewLogORM)
+            .where(
+                ReviewLogORM.error_id.in_(ids),
+                ReviewLogORM.user_id == _user.user_id,
+            )
+            .order_by(ReviewLogORM.reviewed_at.desc(), ReviewLogORM.id.desc())
+        ).scalars().all()
+        for log in logs:
+            # 已按 (reviewed_at desc, id desc) 排序：每题首次出现即最新
+            latest_log.setdefault(log.error_id, log)
+
+    def due_of(r: ErrorRecordORM) -> "date":
+        log = latest_log.get(r.id)
+        if log is not None:
+            return _beijing_date(log.reviewed_at) + timedelta(days=log.interval_days)
+        # 未复习：录入次日首次到期（北京时间）
+        return _beijing_date(r.created_at) + timedelta(days=1)
+
+    entries = [(r, due_of(r)) for r in rows]
+    due_entries = [(r, d) for r, d in entries if d <= today]
+    due_count = len(due_entries)  # 同学科范围到期总数（不受 mode/上限影响）
+
+    def sort_key(entry) -> tuple:
+        r, due = entry
+        # 契约：先到期者优先，同日按创建时间再按题 ID 升序
+        return (due, r.created_at, r.id)
+
+    if mode == "today":
+        selected = sorted(due_entries, key=sort_key)[:REVIEW_BATCH_LIMIT]
+    else:
+        due_sorted = sorted(due_entries, key=sort_key)
+        never_reviewed = sorted(
+            [(r, d) for r, d in entries if r.id not in latest_log and d > today],
+            key=sort_key,
+        )
+        others = sorted(
+            [(r, d) for r, d in entries if r.id in latest_log and d > today],
+            key=sort_key,
+        )
+        selected = (due_sorted + never_reviewed + others)[:REVIEW_BATCH_LIMIT]
+
+    return ErrorReviewBatch(
+        items=[
+            ErrorReviewItem(
+                record=ErrorRecord.model_validate(_to_item(r, db)),
+                due_date=due.isoformat(),
+            )
+            for r, due in selected
+        ],
+        due_count=due_count,
+        as_of_date=today.isoformat(),
+    )
+
+
 @router.get("/{error_id}", response_model=ErrorRecord, summary="错题详情")
 def get_error(
     error_id: str,
@@ -542,7 +740,18 @@ def review_error(
     db: Session = Depends(get_db),
     _user: User = Depends(current_user),
 ) -> ReviewResult:
-    """艾宾浩斯：正确 → 下一间隔档；错误 → 回到 1 天。写 review log 并更新 last_reviewed_at。"""
+    """提交单题评分（契约 v1.27.0：可安全重试的幂等评分）。
+
+    - **间隔规则**：首次一律 1 天；之后答对升级一档（1/2/4/7/15，15 封顶），
+      答错回到 1 天。nextReviewAt 按北京时间自然日；
+    - **幂等（reviewAttemptId 可选）**：同一用户 + 同一题 + 同一 ID + 同一评分
+      重试 → 返回原结果（不再写日志或重算）；同用户复用 ID 但题目或评分不同
+      → 409 ``REVIEW_ATTEMPT_CONFLICT``；并发同键只落一条（主键唯一性 +
+      IntegrityError 后重读）；
+    - **同事务**：review log、last_reviewed_at 与 mastery 派生更新整体成功或
+      失败——中途异常全部回滚，不会留下「写了日志但 mastery 没算」的半态；
+    - 题本归属优先校验（404 先于 409/幂等判定）。
+    """
     row = db.get(ErrorRecordORM, error_id)
     if row is None or row.user_id != _user.user_id or row.deleted_at is not None:
         raise HTTPException(
@@ -550,43 +759,64 @@ def review_error(
             detail={"code": "RESOURCE_NOT_FOUND", "message": "错题不存在"},
         )
 
+    # ---- 幂等前置：attemptId 命中既有日志则重放/409（必须在写任何东西之前）----
+    deterministic_id: str | None = None
+    if payload.review_attempt_id is not None:
+        deterministic_id = _attempt_log_id(_user.user_id, payload.review_attempt_id)
+        existing = db.get(ReviewLogORM, deterministic_id)
+        if existing is not None:
+            return _replay_or_conflict(existing, error_id, payload, _user.user_id)
+
+    # 最新有效复习日志：reviewed_at 降序，相同时间按日志 ID 降序破平（确定性）
     last = db.execute(
         select(ReviewLogORM)
-        .where(ReviewLogORM.error_id == error_id)
-        .order_by(ReviewLogORM.reviewed_at.desc())
+        .where(
+            ReviewLogORM.error_id == error_id,
+            ReviewLogORM.user_id == _user.user_id,
+        )
+        .order_by(ReviewLogORM.reviewed_at.desc(), ReviewLogORM.id.desc())
         .limit(1)
     ).scalars().first()
 
-    if payload.recall_correct:
-        # 找到当前 interval 在间隔序中的位置，进一档；首次从 1 天开始
-        cur = last.interval_days if last else REVIEW_INTERVALS[0]
-        idx = REVIEW_INTERVALS.index(cur) if cur in REVIEW_INTERVALS else 0
-        next_interval = REVIEW_INTERVALS[min(idx + 1, len(REVIEW_INTERVALS) - 1)]
-    else:
-        next_interval = REVIEW_INTERVALS[0]
+    next_interval = _next_interval(last, payload.recall_correct)
+    now_utc = _utcnow()
 
     log = ReviewLogORM(
-        id=_gen("rvl"),
+        # 有 attemptId 时用确定性主键（与用户命名空间绑定）；legacy 保持随机 id
+        id=deterministic_id or _gen("rvl"),
         error_id=error_id,
         user_id=_user.user_id,
         recall_correct=payload.recall_correct,
         interval_days=next_interval,
+        reviewed_at=now_utc,
     )
     db.add(log)
-    row.last_reviewed_at = datetime.utcnow()
-    db.commit()
+    row.last_reviewed_at = now_utc
 
-    # 触发式 mastery 重算（复习改变 recall/recency 因子）。
+    # 🔴 同事务：log + last_reviewed_at + mastery 一次 commit。
     # star 题（无错因）也走艾宾浩斯队列，但不喂 mastery（D48）。
-    if row.error_cause is not None:
-        from .mastery import recompute_and_store
-        for ep in db.execute(
-            select(ErrorPointORM.point_id).where(ErrorPointORM.error_id == error_id)
-        ).all():
-            recompute_and_store(db, _user.user_id, ep[0])
-        db.commit()
+    try:
+        db.flush()  # 让本次 log 进入同事务内的查询（mastery 输入要读到它）
+        if row.error_cause is not None:
+            from .mastery import recompute_and_store
 
-    next_at = (datetime.utcnow() + timedelta(days=next_interval)).date().isoformat()
+            for ep in db.execute(
+                select(ErrorPointORM.point_id).where(ErrorPointORM.error_id == error_id)
+            ).all():
+                recompute_and_store(db, _user.user_id, ep[0])
+        db.commit()
+    except IntegrityError:
+        # 并发同键：另一请求已先写入同一确定性主键。回滚本次（含派生写）后
+        # **重读既有行**——一致则重放原结果，不一致则 409（契约并发语义）。
+        db.rollback()
+        if deterministic_id is None:
+            raise
+        existing = db.get(ReviewLogORM, deterministic_id)
+        if existing is None:
+            raise
+        return _replay_or_conflict(existing, error_id, payload, _user.user_id)
+
+    next_at = (_beijing_date(now_utc) + timedelta(days=next_interval)).isoformat()
     return ReviewResult(
         correct=payload.recall_correct,
         nextReviewAt=next_at,

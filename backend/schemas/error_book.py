@@ -160,6 +160,17 @@ class ReviewSubmit(APIModel):
     model_config = ConfigDict(populate_by_name=True)
 
     recall_correct: bool = Field(..., alias="recallCorrect")
+    # v1.27.0：可选以兼容既有客户端（新全屏流程必传）。小写 UUID v4——
+    # 同一用户、同一题、同一 ID 与评分重试返回原结果（不再写日志或重算）；
+    # 同用户复用 ID 但题目或评分不同 → 409 REVIEW_ATTEMPT_CONFLICT。
+    review_attempt_id: str | None = Field(
+        None,
+        alias="reviewAttemptId",
+        min_length=36,
+        max_length=36,
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        description="小写 UUID v4；每道题的一次评分生成一次，同一次评分重试保持不变。",
+    )
 
 
 class ReviewResult(APIModel):
@@ -168,3 +179,26 @@ class ReviewResult(APIModel):
     correct: bool
     next_review_at: str = Field(..., alias="nextReviewAt")
     interval_days: int = Field(..., alias="intervalDays")
+
+
+class ErrorReviewItem(APIModel):
+    """复习批次的单题（契约 v1.27.0 ErrorReviewItem）。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    record: ErrorRecord
+    due_date: str = Field(..., alias="dueDate", description="该题当前到期日（北京时间）")
+
+
+class ErrorReviewBatch(APIModel):
+    """复习批次（契约 v1.27.0 ErrorReviewBatch）。
+
+    dueCount 是**同学科范围**的到期总数，不受 mode 或本轮 12 上限影响；
+    不是 items 长度（前端据此显示「还剩 N 道」）。
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    items: List[ErrorReviewItem]
+    due_count: int = Field(..., alias="dueCount", ge=0)
+    as_of_date: str = Field(..., alias="asOfDate", description="本批计算基准的北京时间日期。")
