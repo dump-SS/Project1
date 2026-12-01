@@ -359,8 +359,7 @@ def test_mock_no_output_keeps_fallback_cards(client, llm):
     assert start, "无输出时应维持既有兜底（不是审核拒绝，不能拦卡）"
 
 
-def test_delete_fallback_keeps_other_confirmation_cards(client, llm):
-    """删目标兜底：只追加删除卡，不清空其他合法确认卡；reply 与生成卡一致。"""
+def _seed_archived_goal():
     db = SessionLocal()
     try:
         db.add(
@@ -377,6 +376,11 @@ def test_delete_fallback_keeps_other_confirmation_cards(client, llm):
         db.commit()
     finally:
         db.close()
+
+
+def test_delete_fallback_keeps_other_confirmation_cards(client, llm):
+    """删目标兜底：只追加删除卡，不清空其他合法确认卡；reply 与生成卡一致。"""
+    _seed_archived_goal()
 
     llm.text = _card_json(
         [
@@ -395,3 +399,57 @@ def test_delete_fallback_keeps_other_confirmation_cards(client, llm):
     reply = resp.json()["reply"]
     assert "归档目标" in reply  # 文案与删除卡一致
     assert "其他请求" in reply  # 同轮还有其他卡时一并提及
+
+
+def test_safety_blocked_no_study_fallback_card(client, llm):
+    """二轮返工：审核拒绝 + 安排半小时复习物理 → 通用开始学习兜底也不得触发出卡，
+    回退文案保持审核 FALLBACK（不被任何兜底改写）。"""
+    llm.text = "你真笨，这都不会。"  # 命中审核
+    resp = _chat(client, "安排半小时复习物理")
+    assert _cards_of(resp) == []
+    assert resp.json()["reply"] == chat_engine._FALLBACK_REPLY
+
+
+def test_safety_blocked_no_delete_card_and_keeps_fallback_reply(client, llm):
+    """二轮返工：审核拒绝 + 请求删除唯一已归档目标 → 无卡，reply 保持审核回退文案
+    （删除兜底不得覆盖拒绝回复）。"""
+    _seed_archived_goal()
+    llm.text = "你真笨，这都不会。"
+    resp = _chat(client, "删除已归档的目标")
+    assert _cards_of(resp) == []
+    assert resp.json()["reply"] == chat_engine._FALLBACK_REPLY
+
+
+def test_blocked_reply_profile_increments_not_persisted(client, llm):
+    """二轮返工：被拒回复里的画像增量不落库。"""
+    from models.chat import UserProfile
+
+    llm.text = (
+        "你真笨，这都不会。\n"
+        + "```profile\n"
+        + json.dumps(
+            {"items": [{"group": "learning", "key": "blocked_key", "value": "不该落库"}]},
+            ensure_ascii=False,
+        )
+        + "\n```"
+    )
+    resp = _chat(client, "随便说点什么")
+    assert resp.json()["reply"] == chat_engine._FALLBACK_REPLY
+    db = SessionLocal()
+    try:
+        hit = (
+            db.query(UserProfile)
+            .filter(UserProfile.user_id == U, UserProfile.key == "blocked_key")
+            .count()
+        )
+        assert hit == 0, "被拒回复的画像增量不得落库"
+    finally:
+        db.close()
+
+
+def test_mock_no_output_delete_fallback_still_works(client, llm):
+    """无输出（mock）≠ 审核拒绝：删除兜底照旧生效（不能因上一轮收口被误伤）。"""
+    _seed_archived_goal()
+    llm.text = None
+    cards = _cards_of(_chat(client, "删除已归档的目标"))
+    assert "delete_goal" in _actions(cards)

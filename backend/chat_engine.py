@@ -1250,21 +1250,19 @@ def handle_message(
 
     reply, cards, blocked = _resolve_reply(llm_text)
 
-    # 2C（契约 v1.28.0 判例，**只看原始正文 content**——引用/前轮/模型文本不算命令）
-    routing = {
-        "action": None,
-        "start_segments": [],
-        "any_review_segment": False,
-        "silent_only": False,
-    }
     if blocked:
-        # 🔴 实际审核拒绝优先：不继续加任何动作（模型卡与确定性兜底全部不挂）。
-        # 注意无输出（mock）blocked=False，既有兜底照旧。
+        # 🔴 实际审核拒绝优先（2C 二轮返工 2026-12-01）：**所有动作生成路径**
+        # 一律不进——模型卡、2C 分流卡、开始学习兜底、删除目标兜底全不挂；
+        # 被拒回复里的画像增量也不解析落库；回退文案保持原样（不被任何兜底覆盖）。
+        # 注意：无输出（mock/调用失败）blocked=False——既有兜底照旧（见 else 分支）。
         cards = []
+        _profile_increments: list[dict] = []
     else:
+        # ======== 以下仅属于「未被安全审核拒绝」的回复 ========
         # 拒绝模型自行生成两个新 action——只接受服务端生成的卡
         cards = _strip_model_review_actions(cards)
 
+        # 2C（契约 v1.28.0，**只看原始正文 content**——引用/前轮/模型文本不算命令）：
         # 按独立诉求段聚合（剥引号/分句）：陈述与否定只静默所在段，
         # 多诉求多产物，学科/时长只从本段提取、不从另一诉求借用
         routing = _analyze_review_intents(content)
@@ -1299,46 +1297,46 @@ def handle_message(
         if _is_vague_study_request(safe_content):
             cards = [c for c in cards if not _is_start_card(c)]
 
-    # 画像写侧（D50）：解析模型提取的画像增量并落库（事件细节不入画像由 prompt + 双重把关）
-    _profile_increments = _parse_profile_increments(llm_text)
-    _upsert_profile_increments(db, user_id, _profile_increments)
+        # 画像写侧（D50）：解析模型提取的画像增量并落库（事件细节不入画像由 prompt + 双重把关）
+        _profile_increments = _parse_profile_increments(llm_text)
+        _upsert_profile_increments(db, user_id, _profile_increments)
 
-    # 语言风格（#20）：本轮模型识别到用户提了风格要求并写入 → **必须告知用户**已调整
-    if any(it["key"] in _STYLE_KEYS for it in _profile_increments) and "风格" not in reply:
-        reply = (reply.rstrip("。") + "。已按你的要求调整说话风格。")
+        # 语言风格（#20）：本轮模型识别到用户提了风格要求并写入 → **必须告知用户**已调整
+        if any(it["key"] in _STYLE_KEYS for it in _profile_increments) and "风格" not in reply:
+            reply = (reply.rstrip("。") + "。已按你的要求调整说话风格。")
 
-    # 专注动作确定性兜底：LLM 没出卡 / 出的卡漏了 goal(subject) 时，
-    # 用规则从原话抽「学科 + 时长」补一张，保证学科、任务、时长都能对上。
-    # 2C：本轮出现过任何复习相关段（动作/静默/安排）时**跳过整句兜底**——
-    # 整句兜底会把别的诉求里的学科时长借给复习诉求（返工单明令禁止）；
-    # 「安排半小时复习物理」等安排段已在上方逐段出卡，无需再来一次。
-    study_card = None if routing["any_review_segment"] else _extract_study_card(content)
-    if study_card is not None:
-        valid_subjects = set(_STUDY_SUBJECT_MAP.values())
-        has_valid_confirmation = any(
-            c.type == "confirmation"
-            and isinstance((c.payload or {}).get("goal"), dict)
-            and (c.payload or {}).get("goal", {}).get("subject") in valid_subjects
+        # 专注动作确定性兜底：LLM 没出卡 / 出的卡漏了 goal(subject) 时，
+        # 用规则从原话抽「学科 + 时长」补一张，保证学科、任务、时长都能对上。
+        # 2C：本轮出现过任何复习相关段（动作/静默/安排）时**跳过整句兜底**——
+        # 整句兜底会把别的诉求里的学科时长借给复习诉求（返工单明令禁止）；
+        # 「安排半小时复习物理」等安排段已在上方逐段出卡，无需再来一次。
+        study_card = None if routing["any_review_segment"] else _extract_study_card(content)
+        if study_card is not None:
+            valid_subjects = set(_STUDY_SUBJECT_MAP.values())
+            has_valid_confirmation = any(
+                c.type == "confirmation"
+                and isinstance((c.payload or {}).get("goal"), dict)
+                and (c.payload or {}).get("goal", {}).get("subject") in valid_subjects
+                for c in cards
+            )
+            if not has_valid_confirmation:
+                cards = [c for c in cards if c.type != "confirmation"] + [study_card]
+
+        # 删除已归档目标确定性兜底：模型没出 delete_goal 卡、或空转问标题时，
+        # 从原话识别「删除已归档」且只有唯一归档 → 补一张带真实标题的删除确认卡。
+        if not any(
+            c.type == "confirmation" and str((c.payload or {}).get("action")) == "delete_goal"
             for c in cards
-        )
-        if not has_valid_confirmation:
-            cards = [c for c in cards if c.type != "confirmation"] + [study_card]
-
-    # 删除已归档目标确定性兜底：模型没出 delete_goal 卡、或空转问标题时，
-    # 从原话识别「删除已归档」且只有唯一归档 → 补一张带真实标题的删除确认卡。
-    if not any(
-        c.type == "confirmation" and str((c.payload or {}).get("action")) == "delete_goal"
-        for c in cards
-    ):
-        delete_card = _extract_delete_card(db, user_id, content)
-        if delete_card is not None:
-            # 只追加删除卡——**不清空其他合法确认卡**（2C 返工：原实现把
-            # 所有 confirmation 卡都清了，会误删同轮复习/建目标等合法卡）
-            cards = cards + [delete_card]
-            # 生成卡与回复文案一致：覆盖模型的空转问句；同轮还有其他卡时一并提及
-            others = [c for c in cards if c is not delete_card and c.type == "confirmation"]
-            base = "已定位到你唯一一个已归档目标，确认无误后点下面卡片删除即可。"
-            reply = base + ("其他请求也已在下面的卡片里。" if others else "")
+        ):
+            delete_card = _extract_delete_card(db, user_id, content)
+            if delete_card is not None:
+                # 只追加删除卡——**不清空其他合法确认卡**（2C 返工：原实现把
+                # 所有 confirmation 卡都清了，会误删同轮复习/建目标等合法卡）
+                cards = cards + [delete_card]
+                # 生成卡与回复文案一致：覆盖模型的空转问句；同轮还有其他卡时一并提及
+                others = [c for c in cards if c is not delete_card and c.type == "confirmation"]
+                base = "已定位到你唯一一个已归档目标，确认无误后点下面卡片删除即可。"
+                reply = base + ("其他请求也已在下面的卡片里。" if others else "")
 
     stack = _push_branch(stack, _intent_to_branch_type(intent), intent)
     session.context_stack_json = json.dumps(stack, ensure_ascii=False)
