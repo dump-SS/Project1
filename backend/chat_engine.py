@@ -145,22 +145,54 @@ _REVIEW_REPORTED_RE = re.compile(
     r"|听说.{0,6}复习"
 )
 
-#: 中文时长（半小时同义等）：半/一/两/二~六 + 小时|钟头|分钟
-_CN_DURATION_RE = re.compile(r"(半|一|两|二|三|四|五|六)\s*(?:个)?\s*(小时|钟头|分钟|分)")
-_CN_NUM_VALUE = {"半": 0.5, "一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6}
+#: 中文数字（完整串，不许吃尾数）：二十五 / 十一 / 一百五十 / 半
+_CN_DURATION_RE = re.compile(r"(半|[一二两三四五六七八九十百]+|\d{1,3})\s*(?:个)?\s*(小时|钟头|分钟|分)")
+#: 模糊时长（二十几分钟/十几分钟）：整段判不支持，不吃尾数也不硬猜默认
+_VAGUE_DURATION_RE = re.compile(
+    r"(?:[一二两三四五六七八九十百\d]+)\s*几\s*(?:分钟|分|小时|钟头)"
+    r"|十几|二十几|三十几|几十|[几数]\s*(?:分钟|分|小时|钟头)"
+)
+_CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_to_number(raw: str) -> float | None:
+    """中文数字串 → 数值：半=0.5、十=10、十一=11、二十五=25、一百五十=150。
+
+    解析不出（含「几」等模糊成分）返回 None——**整段判不支持**，绝不截尾数。
+    """
+    if raw == "半":
+        return 0.5
+    total = 0.0
+    s = raw
+    if "百" in s:
+        head, _, rest = s.partition("百")
+        total += (_CN_DIGITS.get(head, 1) if head else 1) * 100
+        s = rest
+    if "十" in s:
+        head, _, rest = s.partition("十")
+        total += (_CN_DIGITS.get(head, 1) if head else 1) * 10
+        s = rest
+    if s:
+        if s in _CN_DIGITS:
+            total += _CN_DIGITS[s]
+        else:
+            return None
+    return total or None
 
 
 def _parse_duration_minutes(text: str) -> int | None:
-    """从原话抽时长（分钟）：数字（30分钟/30 分/30min）+ 中文（半小时/一个小时/二十分钟）。"""
+    """从原话抽时长（分钟）：阿拉伯数字优先（30分钟/30min），再完整中文数字
+    （半小时=30 / 一个小时=60 / 二十五分钟=25 / 十一分钟=11）。模糊时长返回 None。"""
     m = _STUDY_MINUTES_RE.search(text)
     if m:
         return int(m.group(1))
     m = _CN_DURATION_RE.search(text)
     if m:
-        value = _CN_NUM_VALUE[m.group(1)]
+        value = _cn_to_number(m.group(1))
+        if value is None:
+            return None
         unit = m.group(2)
-        minutes = value * (60 if unit in ("小时", "钟头") else 1)
-        return int(round(minutes))
+        return int(round(value * (60 if unit in ("小时", "钟头") else 1)))
     return None
 
 
@@ -178,21 +210,34 @@ def _unique_study_subject(text: str) -> tuple[str, str] | None:
     return code, cn
 
 
-def _route_review_intent(content: str) -> str | None:
-    """2C 分流判定（只看**原始用户正文**）：
+#: 引号引用内的内容不是本轮命令——判定前剥离（『』「」「」成对）
+_QUOTED_RE = re.compile(r"[『「“]([^』」”]*)[』」”]")
+#: 请求/意愿标记：段内出现才算「请求」；纯「了」结尾又无标记 = 汇报/陈述
+_REQUEST_MARK_RE = re.compile(r"要|想|帮|请|来|开始|安排|计时|吧|一下|准备|该|给|替我|麻烦")
+_SEGMENT_SPLIT_RE = re.compile(r"[，。；！？,;!?\n]+")
 
-    - 'open_error_review'：明确题本对象（错题/题本/到期题）——含带时长的
-      「复习半小时错题」也保留题本对象，**不启动计时**；
-    - 'choose_review_path'：提到复习但未明确题本对象、也未明确安排/计时
-      （「我要复习」「我想复习数学」）——二选一让用户决定；
-    - 'silent'：有复习词但是否定/陈述过去/定义问句/转述——**不动作**，
-      并要拦掉模型或兜底逻辑在这类正文上生成的开始学习卡；
-    - None：与复习无关，走既有逻辑。
 
-    顺序：先判「不动作」（否定/陈述/转述/定义）→ 题本对象 → 明确安排/计时
-    （交回既有 start_study 路径，不在此出卡）→ 其余歧义。
+def _strip_quoted(text: str) -> str:
+    """剥离成对引号内的引用内容——「请解释这句话：『我要复习错题』」里的引语不是命令。"""
+    return _QUOTED_RE.sub(" ", text or "")
+
+
+def _split_segments(text: str) -> list[str]:
+    """剥掉引用后按标点分句：陈述/否定**只影响所在诉求段**，不吞掉整句。"""
+    stripped = _strip_quoted(text)
+    return [s.strip() for s in _SEGMENT_SPLIT_RE.split(stripped) if s.strip()]
+
+
+def _segment_review_intent(seg: str) -> str | None:
+    """单段复习意图（只看本段）：
+
+    'open'   明确题本对象（错题/题本/到期题）——带时长也保留题本、不启动计时；
+    'start'  明确安排/计时——本段独立走既有 start_study 路径（保留本段学科时长）；
+    'choose' 裸复习/复习+学科——二选一；
+    'silent' 否定/陈述过去/定义问句/转述/完成陈述——**只静默本段**；
+    None     与复习无关（其他诉求原样保留）。
     """
-    text = (content or "").strip()
+    text = (seg or "").strip()
     if not text or not _REVIEW_WORD_RE.search(text):
         return None
     # 不动作优先：否定 / 陈述过去 / 定义问句 / 转述
@@ -203,25 +248,74 @@ def _route_review_intent(content: str) -> str | None:
         or _REVIEW_REPORTED_RE.search(text)
     ):
         return "silent"
+    # 完成体陈述（「我把错题存进题本了」）且无请求标记 → 汇报而非请求
+    if text.rstrip().endswith("了") and not _REQUEST_MARK_RE.search(text):
+        return "silent"
+    # 明确安排/计时 → 本段独立出 start 卡（顺序在题本对象之前：有「安排」时按安排走）
+    if _REVIEW_SCHEDULE_RE.search(text):
+        return "start"
     # 明确题本对象 → 复习题本（带时长也不启动计时）
     if _REVIEW_BOOK_OBJECT_RE.search(text):
         return REVIEW_ACTION_OPEN
-    # 明确安排/计时 → 既有计划/开始学习确认路径（保留学科与时长）
-    if _REVIEW_SCHEDULE_RE.search(text):
-        return None
     # 裸复习 / 复习+学科 → 二选一
     return REVIEW_ACTION_CHOOSE
 
 
-def _build_review_card(action: str, content: str) -> ChatCard:
+def _analyze_review_intents(content: str) -> dict:
+    """把正文按**独立诉求段**聚合（2C 返工 2026-12-01）：
+
+    - 剥离引号引用；按标点分句；逐段判定——陈述/否定只静默所在段，
+    不会吞掉同句其他诉求；多诉求按多产物原则分别产出；
+    - 学科/时长只从**本段**提取，绝不从另一诉求借用。
+
+    返回：
+    - action: (action, subject | None) —— 首个动作段（choose 之后遇到 open 时取更明确的 open）
+    - start_segments: [seg] —— 明确安排/计时的段（逐段出 start_study 卡）
+    - any_review_segment: bool —— 是否出现过复习相关段（命中则不跑整句 study 兜底，防借诉求）
+    - silent_only: bool —— 只有静默复习段（否定/陈述等），无动作无安排
+    """
+    actions: list[tuple[str, tuple[str, str] | None]] = []
+    start_segments: list[str] = []
+    any_review = False
+    saw_silent = False
+    for seg in _split_segments(content):
+        kind = _segment_review_intent(seg)
+        if kind is None:
+            continue
+        any_review = True
+        if kind == "start":
+            start_segments.append(seg)
+            continue
+        if kind == "silent":
+            saw_silent = True
+            continue
+        actions.append((kind, _unique_study_subject(seg)))
+
+    chosen: tuple[str, tuple[str, str] | None] | None = None
+    for action, subject in actions:
+        if chosen is None:
+            chosen = (action, subject)
+        elif chosen[0] == REVIEW_ACTION_CHOOSE and action == REVIEW_ACTION_OPEN:
+            # 更明确的题本意图优先（「先复习吧，再复习错题」）
+            chosen = (action, subject)
+    return {
+        "action": chosen,
+        "start_segments": start_segments,
+        "any_review_segment": any_review,
+        "silent_only": saw_silent and not actions and not start_segments,
+    }
+
+
+def _build_review_card(
+    action: str, subject: tuple[str, str] | None = None
+) -> ChatCard:
     """服务端生成 2C 确认卡。payload **仅含 action 及可选 subject**（契约 v1.28.0）。
 
     刻意不写 goal/plan/task——那两个键会让 `_is_start_card` 把本卡误判成
     「开始学习」卡（study 兜底会去重/替换它）。
-    subject 仅在用户明确指定且能唯一识别为题本学科时传（排除 other）。
+    subject 仅在**本诉求段内**明确指定且能唯一识别为题本学科时传（排除 other）。
     """
     payload: dict = {"action": action}
-    subject = _unique_study_subject(content)
     if subject is not None:
         payload["subject"] = subject[0]
 
@@ -603,8 +697,15 @@ def _parse_cards(llm_text: str) -> list[ChatCard]:
 
 
 def _resolve_reply(llm_text: str | None) -> tuple[str, list, bool]:
+    """解析模型回复。第三返回值 **只表示真实安全审核拒绝**（2C 返工 2026-12-01）。
+
+    - 无输出（mock/调用失败）→ blocked=False：**既有兜底照旧**（不是审核问题，
+      不该拦掉确定性兜底卡）；调用方用 llm_text is None 区分「没输出」；
+    - 安全审核拒绝 → blocked=True：调用方必须**不继续加任何动作卡**
+      （实际审核拒绝优先）。
+    """
     if not llm_text:
-        return _FALLBACK_REPLY, [], True
+        return _FALLBACK_REPLY, [], False
     passed, reason = safety_check(llm_text)
     if not passed:
         logger.warning("[CHAT] LLM 输出被安全审核拦截: %s", reason)
@@ -751,6 +852,10 @@ def _extract_study_card(content: str) -> ChatCard | None:
             break
 
     minutes = _parse_duration_minutes(text)
+    # 模糊时长（二十几分钟/十几分钟）：整段判不支持——不吃尾数、也不硬猜默认时长，
+    # 不出卡交模型追问（2C 返工单：不能吃尾数）
+    if minutes is None and _VAGUE_DURATION_RE.search(text):
+        return None
 
     # 任务方向：命中「背书/刷题/复习…」才够具体，能作为任务文案
     direction = None
@@ -1143,26 +1248,56 @@ def handle_message(
         },
     )
 
-    reply, cards, _blocked = _resolve_reply(llm_text)
+    reply, cards, blocked = _resolve_reply(llm_text)
 
-    # 2C（契约 v1.28.0）：拒绝模型自行生成两个新 action——只接受服务端生成的卡
-    cards = _strip_model_review_actions(cards)
+    # 2C（契约 v1.28.0 判例，**只看原始正文 content**——引用/前轮/模型文本不算命令）
+    routing = {
+        "action": None,
+        "start_segments": [],
+        "any_review_segment": False,
+        "silent_only": False,
+    }
+    if blocked:
+        # 🔴 实际审核拒绝优先：不继续加任何动作（模型卡与确定性兜底全部不挂）。
+        # 注意无输出（mock）blocked=False，既有兜底照旧。
+        cards = []
+    else:
+        # 拒绝模型自行生成两个新 action——只接受服务端生成的卡
+        cards = _strip_model_review_actions(cards)
 
-    # 2C：主对话复习意图分流（**只看原始正文 content**，引用/历史/模型文本不算命令）
-    review_route = _route_review_intent(content)
-    if review_route in (REVIEW_ACTION_OPEN, REVIEW_ACTION_CHOOSE):
-        # 服务端出分流卡；同一复习诉求上的模型开始学习卡按诉求去重拦掉，
-        # 其他明确请求的合法卡片（建目标/删目标/非复习任务）原样保留
-        cards = [c for c in cards if not _is_review_start_card(c)]
-        cards = cards + [_build_review_card(review_route, content)]
-    elif review_route == "silent":
-        # 否定/陈述过去/定义问句/转述：复习词不构成动作——模型与兜底都不得出开始卡
-        cards = [c for c in cards if not _is_start_card(c)]
+        # 按独立诉求段聚合（剥引号/分句）：陈述与否定只静默所在段，
+        # 多诉求多产物，学科/时长只从本段提取、不从另一诉求借用
+        routing = _analyze_review_intents(content)
+        action_info = routing["action"]
+        if action_info is not None:
+            action, subject = action_info
+            # 同一复习诉求上冲突的模型开始卡按诉求去重拦掉；
+            # 其他明确请求的合法卡片（建目标/删目标/非复习任务）原样保留
+            cards = [c for c in cards if not _is_review_start_card(c)]
+            cards = cards + [_build_review_card(action, subject)]
+        elif routing["silent_only"]:
+            # 只有否定/陈述/定义/转述段：复习词不构成动作——模型开始卡剥掉
+            cards = [c for c in cards if not _is_start_card(c)]
 
-    # 先问清楚再给卡：模型若在模糊学习请求（没说方向/内容）里误出了开始学习卡，
-    # 直接剥掉它（它可能就是那张「基础知识点复习」卡）——只留追问文字，不默认内容。
-    if _is_vague_study_request(safe_content):
-        cards = [c for c in cards if not _is_start_card(c)]
+        # 明确安排/计时的**独立诉求段**：逐段出 start_study 卡（本段学科+时长）。
+        # 与模型已有 start 卡按 goal 去重，避免同诉求两张卡。
+        for seg in routing["start_segments"]:
+            start_card = _extract_study_card(seg)
+            if start_card is None:
+                continue
+            same_goal = any(
+                c.type == "confirmation"
+                and (c.payload or {}).get("action") == "start_study"
+                and (c.payload or {}).get("goal") == (start_card.payload or {}).get("goal")
+                for c in cards
+            )
+            if not same_goal:
+                cards.append(start_card)
+
+        # 先问清楚再给卡：模型若在模糊学习请求（没说方向/内容）里误出了开始学习卡，
+        # 直接剥掉它（它可能就是那张「基础知识点复习」卡）——只留追问文字，不默认内容。
+        if _is_vague_study_request(safe_content):
+            cards = [c for c in cards if not _is_start_card(c)]
 
     # 画像写侧（D50）：解析模型提取的画像增量并落库（事件细节不入画像由 prompt + 双重把关）
     _profile_increments = _parse_profile_increments(llm_text)
@@ -1174,10 +1309,10 @@ def handle_message(
 
     # 专注动作确定性兜底：LLM 没出卡 / 出的卡漏了 goal(subject) 时，
     # 用规则从原话抽「学科 + 时长」补一张，保证学科、任务、时长都能对上。
-    # 2C：复习分流命中（去题本/二选一/静默）的轮次不补 start_study 兜底卡——
-    # 「复习半小时错题」保留题本对象不启动计时；「我昨天复习了物理」不出卡。
-    # 只有明确安排/计时（_route 返回 None）才继续走既有兜底。
-    study_card = None if review_route is not None else _extract_study_card(content)
+    # 2C：本轮出现过任何复习相关段（动作/静默/安排）时**跳过整句兜底**——
+    # 整句兜底会把别的诉求里的学科时长借给复习诉求（返工单明令禁止）；
+    # 「安排半小时复习物理」等安排段已在上方逐段出卡，无需再来一次。
+    study_card = None if routing["any_review_segment"] else _extract_study_card(content)
     if study_card is not None:
         valid_subjects = set(_STUDY_SUBJECT_MAP.values())
         has_valid_confirmation = any(
@@ -1197,9 +1332,13 @@ def handle_message(
     ):
         delete_card = _extract_delete_card(db, user_id, content)
         if delete_card is not None:
-            cards = [c for c in cards if c.type != "confirmation"] + [delete_card]
-            # 覆盖模型的「请告诉我标题」这类空转问句，改为驱动用户点卡确认
-            reply = "已定位到你唯一一个已归档目标，确认无误后点下面卡片删除即可。"
+            # 只追加删除卡——**不清空其他合法确认卡**（2C 返工：原实现把
+            # 所有 confirmation 卡都清了，会误删同轮复习/建目标等合法卡）
+            cards = cards + [delete_card]
+            # 生成卡与回复文案一致：覆盖模型的空转问句；同轮还有其他卡时一并提及
+            others = [c for c in cards if c is not delete_card and c.type == "confirmation"]
+            base = "已定位到你唯一一个已归档目标，确认无误后点下面卡片删除即可。"
+            reply = base + ("其他请求也已在下面的卡片里。" if others else "")
 
     stack = _push_branch(stack, _intent_to_branch_type(intent), intent)
     session.context_stack_json = json.dumps(stack, ensure_ascii=False)
