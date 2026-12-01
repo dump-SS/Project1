@@ -108,6 +108,165 @@ _STUDY_DIRECTION_MAP = {
     "写作业": "写作业", "做作业": "写作业",
 }
 
+# ---------------- 2C（契约 v1.28.0）：主对话复习意图分流 ----------------
+# 判例依据**原始本轮用户正文**（content），不把引用/历史/模型生成文本当命令。
+# 两个服务端生成的 action（模型自行生成的一律剥离）：
+REVIEW_ACTION_OPEN = "open_error_review"       # 单按钮「复习题本」
+REVIEW_ACTION_CHOOSE = "choose_review_path"    # 二选一「复习题本／安排复习时间」
+_SERVER_ONLY_CARD_ACTIONS = {REVIEW_ACTION_OPEN, REVIEW_ACTION_CHOOSE}
+
+#: 复习相关词（出现才进入分流判定）
+_REVIEW_WORD_RE = re.compile(r"复习|错题|题本|到期")
+#: 明确题本对象（错题/题本/到期题）→ 直接去题本，不启动计时
+_REVIEW_BOOK_OBJECT_RE = re.compile(r"错题|题本|错题本|到期(?:的|题)?")
+#: 明确安排/计时信号 → 走既有计划/开始学习确认路径（保留学科与时长）
+_REVIEW_SCHEDULE_RE = re.compile(r"安排|计时|定个?时|定时|专注|开始学|番茄钟|自习")
+#: 否定（我不想复习）：复习词不构成动作。刻意**整词化**——单字「没/别/不」
+#: 会误伤「没听懂，帮我复习」「区别」「别的科目」这类正常请求。
+_REVIEW_NEGATION_RE = re.compile(
+    r"不(?:太)?想(?:再|去)?复习|不复习|不用复习|不要复习|不必复习"
+    r"|别(?:再)?复习|没复习|没(?:有)?(?:时间|空|工夫|功夫)(?:复习|看书|刷题)?"
+)
+#: 陈述过去（我昨天复习了物理）：不是本轮的复习请求。
+#: 刻意不收「上午/下午/晚上」——它们不必然是过去（「晚上复习物理」是安排）。
+_REVIEW_PAST_RE = re.compile(
+    r"(?:昨天|前天|上周[一二三四五六日天]?|之前|已经|刚刚|刚才).{0,6}复习"
+    r"|复习(?:了|过|完)"
+)
+#: 定义/元问题（复习是什么意思 / 怎么复习 / 为什么要复习）。
+#: 刻意不强匹配裸「什么意思」——离复习很远的客套问句不该让整轮静默。
+_REVIEW_META_RE = re.compile(
+    r"复习(?:是)?(?:什么|啥)(?:意思|东西)?|(?:什么|啥)(?:是|叫)复习"
+    r"|(?:怎么|如何|怎样|为什么|为什么要|需不需要|要不要)复习"
+)
+#: 转述（老师说复习 / 听说要复习）：不构成本轮动作
+_REVIEW_REPORTED_RE = re.compile(
+    r"(?:老师|妈妈|爸爸|家长|同学|别人|他|她|他们).{0,6}(?:说|讲|要求|建议|布置).{0,6}复习"
+    r"|听说.{0,6}复习"
+)
+
+#: 中文时长（半小时同义等）：半/一/两/二~六 + 小时|钟头|分钟
+_CN_DURATION_RE = re.compile(r"(半|一|两|二|三|四|五|六)\s*(?:个)?\s*(小时|钟头|分钟|分)")
+_CN_NUM_VALUE = {"半": 0.5, "一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6}
+
+
+def _parse_duration_minutes(text: str) -> int | None:
+    """从原话抽时长（分钟）：数字（30分钟/30 分/30min）+ 中文（半小时/一个小时/二十分钟）。"""
+    m = _STUDY_MINUTES_RE.search(text)
+    if m:
+        return int(m.group(1))
+    m = _CN_DURATION_RE.search(text)
+    if m:
+        value = _CN_NUM_VALUE[m.group(1)]
+        unit = m.group(2)
+        minutes = value * (60 if unit in ("小时", "钟头") else 1)
+        return int(round(minutes))
+    return None
+
+
+def _unique_study_subject(text: str) -> tuple[str, str] | None:
+    """正文里**唯一**识别出的学科（中文学科词映射）。多学科并列时返回 None（歧义不传）。"""
+    codes: list[tuple[str, str]] = []
+    for cn, code in _STUDY_SUBJECT_MAP.items():
+        if cn in text:
+            codes.append((code, cn))
+    uniq = {code for code, _ in codes}
+    if len(uniq) != 1:
+        return None
+    code = next(iter(uniq))
+    cn = next(cn for c, cn in codes if c == code)
+    return code, cn
+
+
+def _route_review_intent(content: str) -> str | None:
+    """2C 分流判定（只看**原始用户正文**）：
+
+    - 'open_error_review'：明确题本对象（错题/题本/到期题）——含带时长的
+      「复习半小时错题」也保留题本对象，**不启动计时**；
+    - 'choose_review_path'：提到复习但未明确题本对象、也未明确安排/计时
+      （「我要复习」「我想复习数学」）——二选一让用户决定；
+    - 'silent'：有复习词但是否定/陈述过去/定义问句/转述——**不动作**，
+      并要拦掉模型或兜底逻辑在这类正文上生成的开始学习卡；
+    - None：与复习无关，走既有逻辑。
+
+    顺序：先判「不动作」（否定/陈述/转述/定义）→ 题本对象 → 明确安排/计时
+    （交回既有 start_study 路径，不在此出卡）→ 其余歧义。
+    """
+    text = (content or "").strip()
+    if not text or not _REVIEW_WORD_RE.search(text):
+        return None
+    # 不动作优先：否定 / 陈述过去 / 定义问句 / 转述
+    if (
+        _REVIEW_NEGATION_RE.search(text)
+        or _REVIEW_PAST_RE.search(text)
+        or _REVIEW_META_RE.search(text)
+        or _REVIEW_REPORTED_RE.search(text)
+    ):
+        return "silent"
+    # 明确题本对象 → 复习题本（带时长也不启动计时）
+    if _REVIEW_BOOK_OBJECT_RE.search(text):
+        return REVIEW_ACTION_OPEN
+    # 明确安排/计时 → 既有计划/开始学习确认路径（保留学科与时长）
+    if _REVIEW_SCHEDULE_RE.search(text):
+        return None
+    # 裸复习 / 复习+学科 → 二选一
+    return REVIEW_ACTION_CHOOSE
+
+
+def _build_review_card(action: str, content: str) -> ChatCard:
+    """服务端生成 2C 确认卡。payload **仅含 action 及可选 subject**（契约 v1.28.0）。
+
+    刻意不写 goal/plan/task——那两个键会让 `_is_start_card` 把本卡误判成
+    「开始学习」卡（study 兜底会去重/替换它）。
+    subject 仅在用户明确指定且能唯一识别为题本学科时传（排除 other）。
+    """
+    payload: dict = {"action": action}
+    subject = _unique_study_subject(content)
+    if subject is not None:
+        payload["subject"] = subject[0]
+
+    if action == REVIEW_ACTION_OPEN:
+        title = "复习题本"
+        summary = "去题本复习今天到期的题"
+    else:
+        title = "选择复习方式"
+        summary = "去题本复习，或安排一段复习时间"
+    items = [{"label": "方式", "value": "复习题本" if action == REVIEW_ACTION_OPEN else "复习题本 / 安排时间"}]
+    if subject is not None:
+        items.insert(0, {"label": "学科", "value": subject[1]})
+    return ChatCard(
+        type="confirmation",
+        title=title,
+        display={"summary": summary, "items": items},
+        payload=payload,
+    )
+
+
+def _strip_model_review_actions(cards: list[ChatCard]) -> list[ChatCard]:
+    """拒绝模型自行生成 2C 的两个新 action——只接受服务端生成的卡。"""
+    return [
+        c
+        for c in cards
+        if str((c.payload or {}).get("action")) not in _SERVER_ONLY_CARD_ACTIONS
+    ]
+
+
+def _is_review_start_card(card: ChatCard) -> bool:
+    """是否为「同一复习诉求上冲突」的开始学习卡（payload 的 task/title 点名复习）。
+
+    只拦与复习诉求冲突的那种；其他明确请求的卡片（建目标/删目标/非复习任务）
+    必须保留（契约：保留同轮明确的合法其他动作和非动作卡）。
+    """
+    if not _is_start_card(card):
+        return False
+    p = card.payload or {}
+    text = f"{p.get('task') or ''} {card.title or ''}"
+    if "复习" in text:
+        return True
+    if isinstance(p.get("goal"), dict) and "复习" in str(p.get("goal")):
+        return True
+    return False
+
 
 def _gen(prefix: str) -> str:
     import uuid
@@ -591,8 +750,7 @@ def _extract_study_card(content: str) -> ChatCard | None:
             subject_cn = cn
             break
 
-    m = _STUDY_MINUTES_RE.search(text)
-    minutes = int(m.group(1)) if m else None
+    minutes = _parse_duration_minutes(text)
 
     # 任务方向：命中「背书/刷题/复习…」才够具体，能作为任务文案
     direction = None
@@ -987,6 +1145,20 @@ def handle_message(
 
     reply, cards, _blocked = _resolve_reply(llm_text)
 
+    # 2C（契约 v1.28.0）：拒绝模型自行生成两个新 action——只接受服务端生成的卡
+    cards = _strip_model_review_actions(cards)
+
+    # 2C：主对话复习意图分流（**只看原始正文 content**，引用/历史/模型文本不算命令）
+    review_route = _route_review_intent(content)
+    if review_route in (REVIEW_ACTION_OPEN, REVIEW_ACTION_CHOOSE):
+        # 服务端出分流卡；同一复习诉求上的模型开始学习卡按诉求去重拦掉，
+        # 其他明确请求的合法卡片（建目标/删目标/非复习任务）原样保留
+        cards = [c for c in cards if not _is_review_start_card(c)]
+        cards = cards + [_build_review_card(review_route, content)]
+    elif review_route == "silent":
+        # 否定/陈述过去/定义问句/转述：复习词不构成动作——模型与兜底都不得出开始卡
+        cards = [c for c in cards if not _is_start_card(c)]
+
     # 先问清楚再给卡：模型若在模糊学习请求（没说方向/内容）里误出了开始学习卡，
     # 直接剥掉它（它可能就是那张「基础知识点复习」卡）——只留追问文字，不默认内容。
     if _is_vague_study_request(safe_content):
@@ -1002,7 +1174,10 @@ def handle_message(
 
     # 专注动作确定性兜底：LLM 没出卡 / 出的卡漏了 goal(subject) 时，
     # 用规则从原话抽「学科 + 时长」补一张，保证学科、任务、时长都能对上。
-    study_card = _extract_study_card(content)
+    # 2C：复习分流命中（去题本/二选一/静默）的轮次不补 start_study 兜底卡——
+    # 「复习半小时错题」保留题本对象不启动计时；「我昨天复习了物理」不出卡。
+    # 只有明确安排/计时（_route 返回 None）才继续走既有兜底。
+    study_card = None if review_route is not None else _extract_study_card(content)
     if study_card is not None:
         valid_subjects = set(_STUDY_SUBJECT_MAP.values())
         has_valid_confirmation = any(
