@@ -463,11 +463,89 @@ function KnowledgeCard({ card }: { card: ChatCard }) {
   )
 }
 
+/* ============ confirmation：复习题本 / 复习路径二选一（v1.28.0） ============ */
+
+const REVIEW_SUBJECT_CODES: Subject[] = ['SX', 'YY', 'WL', 'HX', 'YW', 'LS', 'DL', 'ZZ', 'SW']
+
+function reviewPath(subjectValue: unknown): string {
+  const subject = typeof subjectValue === 'string'
+    && (REVIEW_SUBJECT_CODES as string[]).includes(subjectValue)
+    ? subjectValue
+    : null
+  const params = new URLSearchParams({ mode: 'today' })
+  if (subject) params.set('subject', subject)
+  return `/knowledge/review?${params.toString()}`
+}
+
+function ReviewCardBody({ card }: { card: ChatCard }) {
+  return (
+    <>
+      <div className="chat-card-title">{card.title}</div>
+      {card.display?.summary && <div className="chat-card-summary">{card.display.summary}</div>}
+      <CardItems items={card.display?.items} />
+    </>
+  )
+}
+
+function OpenErrorReviewCard({ card }: { card: ChatCard }) {
+  const navigate = useNavigate()
+  return (
+    <div className="chat-card chat-card-confirmation">
+      <ReviewCardBody card={card} />
+      <div className="chat-card-actions">
+        <button
+          type="button"
+          className="chat-card-btn chat-card-btn-primary"
+          onClick={() => {
+            trackCardClicked(card, 'open_error_review')
+            navigate(reviewPath(card.payload?.subject))
+          }}
+        >
+          复习题本
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function ChooseReviewPathCard({ card }: { card: ChatCard }) {
+  const navigate = useNavigate()
+  return (
+    <div className="chat-card chat-card-confirmation">
+      <ReviewCardBody card={card} />
+      <div className="chat-card-actions">
+        <button
+          type="button"
+          className="chat-card-btn chat-card-btn-primary"
+          onClick={() => {
+            trackCardClicked(card, 'choose_review_path_review')
+            navigate(reviewPath(card.payload?.subject))
+          }}
+        >
+          复习题本
+        </button>
+        <button
+          type="button"
+          className="chat-card-btn"
+          onClick={() => {
+            trackCardClicked(card, 'choose_review_path_schedule')
+            navigate('/study-guide')
+          }}
+        >
+          安排复习时间
+        </button>
+      </div>
+    </div>
+  )
+}
+
 /* ============ 分发入口 ============ */
 
 function ConfirmationCard({ card }: { card: ChatCard }) {
   const p = card.payload || {}
   const action = p.action
+  if (action === 'open_error_review') return <OpenErrorReviewCard card={card} />
+  if (action === 'choose_review_path') return <ChooseReviewPathCard card={card} />
   if (action === 'start_study') return <StartStudyCard card={card} />
   if (action === 'create_goal') return <CreateGoalCard card={card} />
   if (action === 'delete_goal') return <DeleteGoalCard card={card} />
